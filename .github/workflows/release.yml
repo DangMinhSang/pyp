@@ -15,8 +15,21 @@ jobs:
     runs-on: windows-latest
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Checkout repository (SHA-256 compatible)
+        shell: bash
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SERVER_URL: ${{ github.server_url }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          AUTH_B64=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')
+          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+          git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
+            clone --depth 1 --branch "$REF_NAME" "$REPO_URL" .
+          git status --short --branch
+          git rev-parse HEAD
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -25,26 +38,43 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm install
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install
 
       - name: Build all workspaces
-        run: npm run build
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm run build
 
       - name: Run all unit tests
-        run: npm test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm test
 
       - name: Bundle standalone CLI & verify npm tarball
+        shell: bash
         run: |
+          set -euo pipefail
           npm run bundle:cli
           node bin/pyp.mjs --help
           npm pack
 
       - name: Build Windows Desktop App (.exe NSIS + Portable)
-        run: npm run dist:win
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+        run: |
+          set -euo pipefail
+          npm --workspace=@pyp/desktop run dist:win
 
       - name: List release artifacts
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           Get-ChildItem -Path packages/desktop/release -Filter "*.exe" | Format-Table Name, Length
           Get-ChildItem -Path . -Filter "*.tgz" | Format-Table Name, Length
 
@@ -52,6 +82,8 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ github.ref_name }}
+          name: PYP ${{ github.ref_name }}
           generate_release_notes: true
           files: |
             packages/desktop/release/*.exe
