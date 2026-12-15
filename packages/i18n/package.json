@@ -1,0 +1,23 @@
+{
+  "name": "@pyp/i18n",
+  "version": "1.0.0",
+  "description": "Zero-dependency multi-language UI, CLI, and Polygon statement internationalization for PYP (Push Your Problem)",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  }
+}

@@ -1,0 +1,61 @@
+name: Release PYP
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release-windows:
+    name: Build, Test & Release Windows Desktop (.exe) + CLI
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm install
+
+      - name: Build all workspaces
+        run: npm run build
+
+      - name: Run all unit tests
+        run: npm test
+
+      - name: Bundle standalone CLI & verify npm tarball
+        run: |
+          npm run bundle:cli
+          node bin/pyp.mjs --help
+          npm pack
+
+      - name: Build Windows Desktop App (.exe NSIS + Portable)
+        run: npm run dist:win
+
+      - name: List release artifacts
+        shell: pwsh
+        run: |
+          Get-ChildItem -Path packages/desktop/release -Filter "*.exe" | Format-Table Name, Length
+          Get-ChildItem -Path . -Filter "*.tgz" | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            packages/desktop/release/*.exe
+            packages/desktop/release/*.exe.blockmap
+            *.tgz
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

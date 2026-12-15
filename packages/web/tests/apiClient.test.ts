@@ -1,0 +1,106 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { api, textToBase64, type PypDesktopApi } from '../src/lib/api';
+
+describe('api dual-mode client (Desktop IPC primary + HTTP fallback)', () => {
+  const originalWindow = (globalThis as { window?: unknown }).window;
+  const originalFetch = globalThis.fetch;
+
+  afterEach(() => {
+    if (originalWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = originalWindow;
+    }
+    globalThis.fetch = originalFetch;
+    vi.restoreAllMocks();
+  });
+
+  it('routes all calls through window.pypDesktop when in Desktop mode', async () => {
+    const mockDesktop: Partial<PypDesktopApi> = {
+      isDesktop: true,
+      platform: 'win32',
+      getHealth: vi.fn().mockResolvedValue({
+        ok: true,
+        version: '1.0.0',
+        activeProfile: 'default',
+        workspaceDir: 'C:\\problems',
+        isDesktop: true,
+      }),
+      callPolygon: vi.fn().mockResolvedValue({
+        status: 'OK',
+        result: [{ id: 42, name: 'A + B' }],
+      }),
+      pickFolder: vi.fn().mockResolvedValue('C:\\picked-dir'),
+      downloadPolygon: vi.fn().mockResolvedValue({
+        ok: true,
+        savedPath: 'C:\\Downloads\\pkg.zip',
+      }),
+    };
+
+    (globalThis as { window?: unknown }).window = { pypDesktop: mockDesktop };
+
+    expect(api.isDesktop()).toBe(true);
+
+    const health = await api.getHealth();
+    expect(health.isDesktop).toBe(true);
+    expect(health.activeProfile).toBe('default');
+    expect(mockDesktop.getHealth).toHaveBeenCalledTimes(1);
+
+    const problems = await api.callPolygon('problems.list', {
+      showDeleted: false,
+      omitted: undefined,
+      clearNotes: '',
+    });
+    expect(problems).toEqual([{ id: 42, name: 'A + B' }]);
+    expect(mockDesktop.callPolygon).toHaveBeenCalledWith('problems.list', {
+      profile: undefined,
+      params: { showDeleted: false, clearNotes: '' },
+    });
+
+    const folder = await api.pickFolder('C:\\');
+    expect(folder).toBe('C:\\picked-dir');
+
+    const dl = await api.downloadPolygon('problem.package', { problemId: 42, packageId: 7 }, 'pkg.zip');
+    expect(dl.savedPath).toBe('C:\\Downloads\\pkg.zip');
+  });
+
+  it('falls back to /api/* HTTP endpoints when window.pypDesktop is absent', async () => {
+    (globalThis as { window?: unknown }).window = {};
+    expect(api.isDesktop()).toBe(false);
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      text: async () => JSON.stringify({ status: 'OK', result: { timeLimit: 1000 } }),
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    const info = await api.callPolygon<{ timeLimit: number }>('problem.info', { problemId: 99 });
+    expect(info.timeLimit).toBe(1000);
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/polygon/call/problem.info',
+      expect.objectContaining({ method: 'POST' })
+    );
+  });
+
+  it('throws ApiError when Polygon returns FAILED status', async () => {
+    const mockDesktop: Partial<PypDesktopApi> = {
+      isDesktop: true,
+      platform: 'win32',
+      callPolygon: vi.fn().mockResolvedValue({
+        status: 'FAILED',
+        comment: 'Invalid apiSig',
+      }),
+    };
+    (globalThis as { window?: unknown }).window = { pypDesktop: mockDesktop };
+
+    await expect(api.callPolygon('problems.list')).rejects.toThrow('Invalid apiSig');
+  });
+
+  it('encodes UTF-8 Vietnamese/Chinese text to base64 accurately', () => {
+    const sample = 'Bài toán A + B — 算法竞赛';
+    const b64 = textToBase64(sample);
+    const decoded = Buffer.from(b64, 'base64').toString('utf8');
+    expect(decoded).toBe(sample);
+  });
+});

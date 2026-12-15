@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Build outputs
+bin/
+dist/
+build/
+release/
+staged/
+*.tsbuildinfo
+*.tgz
+
+# Coverage & test artifacts
+coverage/
+.vitest/
+
+# Environment & local credentials (NEVER commit Polygon secrets!)
+.env
+.env.*
+!.env.example
+.pyp/
+pyp.config.json
+
+# OS & Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log

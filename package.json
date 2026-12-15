@@ -1,0 +1,83 @@
+{
+  "name": "pyp-polygon",
+  "version": "1.0.0",
+  "description": "PYP — Push Your Problem: Complete multi-language SDK, CLI & Desktop IDE for the Codeforces Polygon API",
+  "keywords": [
+    "codeforces",
+    "polygon",
+    "polygon-api",
+    "competitive-programming",
+    "icpc",
+    "ioi",
+    "problem-setting",
+    "cli",
+    "electron"
+  ],
+  "license": "MIT",
+  "author": "DangMinhSang",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/DangMinhSang/pyp.git"
+  },
+  "homepage": "https://github.com/DangMinhSang/pyp#readme",
+  "bugs": {
+    "url": "https://github.com/DangMinhSang/pyp/issues"
+  },
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "bin": {
+    "pyp": "bin/pyp.mjs"
+  },
+  "files": [
+    "bin/",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "build": "npm run build -w @pyp/core && npm run build -w @pyp/i18n && npm run build -w @pyp/server && npm run build -w @pyp/cli && npm run build -w @pyp/web && npm run build -w @pyp/desktop",
+    "build:core": "npm run build -w @pyp/core",
+    "build:i18n": "npm run build -w @pyp/i18n",
+    "build:server": "npm run build -w @pyp/server",
+    "build:cli": "npm run build -w @pyp/cli",
+    "build:web": "npm run build -w @pyp/web",
+    "build:desktop": "npm run build -w @pyp/desktop",
+    "bundle:cli": "node scripts/bundle-cli.mjs",
+    "prepack": "npm run bundle:cli",
+    "prepare": "node scripts/prepare.mjs",
+    "test": "npm run test --workspaces --if-present",
+    "test:core": "npm run test -w @pyp/core",
+    "test:i18n": "npm run test -w @pyp/i18n",
+    "test:server": "npm run test -w @pyp/server",
+    "test:cli": "npm run test -w @pyp/cli",
+    "test:web": "npm run test -w @pyp/web",
+    "test:desktop": "npm run test -w @pyp/desktop",
+    "cli": "node packages/cli/dist/bin.js",
+    "ui": "node packages/cli/dist/bin.js ui",
+    "app": "npm --workspace=@pyp/desktop run start",
+    "dist:win": "npm --workspace=@pyp/desktop run dist:win",
+    "dev:server": "npm run dev -w @pyp/server",
+    "dev:web": "npm run dev -w @pyp/web",
+    "dev:desktop": "npm run dev -w @pyp/desktop",
+    "dev": "npm run build:core && npm run build:i18n && npm run dev:server",
+    "clean": "node -e \"const fs=require('node:fs'); for (const p of ['bin','packages/core/dist','packages/i18n/dist','packages/server/dist','packages/cli/dist','packages/web/dist','packages/desktop/dist','packages/desktop/release']) fs.rmSync(p,{recursive:true,force:true})\""
+  },
+  "dependencies": {
+    "chalk": "^5.4.1",
+    "commander": "^12.1.0",
+    "cors": "^2.8.5",
+    "express": "^4.21.2",
+    "js-yaml": "^4.1.0",
+    "multer": "^1.4.5-lts.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "esbuild": "^0.25.0",
+    "typescript": "^5.7.2",
+    "vitest": "^3.0.5"
+  }
+}
