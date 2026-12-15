@@ -37,9 +37,9 @@ function readDesktopVersion(): string {
   try {
     const pkgPath = path.resolve(__dirname, '../package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version || '1.0.0';
+    return pkg.version || '1.1.0';
   } catch {
-    return '1.0.0';
+    return '1.1.0';
   }
 }
 
@@ -135,6 +135,42 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
   const store = new ProfileStore(configPath);
   const version = readDesktopVersion();
 
+  // Keep PolygonClient instances warm per profile key to avoid re-reading config.json
+  // on every call and to preserve Node's undici HTTP Keep-Alive / TLS connection pool.
+  const clientCache = new Map<string, WrappedCoreClientHandle>();
+  let cachedConfigMtimeMs: number | null = null;
+  let cachedEnvFingerprint: string | null = null;
+
+  const readConfigMtimeMs = (): number => {
+    try {
+      return fs.statSync(store.getConfigPath()).mtimeMs;
+    } catch {
+      return -1;
+    }
+  };
+
+  const readEnvFingerprint = (): string =>
+    `${process.env.POLYGON_API_KEY ?? ''}\0${process.env.POLYGON_API_SECRET ?? ''}\0${process.env.POLYGON_API_URL ?? ''}\0${process.env.POLYGON_PIN ?? ''}`;
+
+  const invalidateClientCache = (): void => {
+    clientCache.clear();
+    cachedConfigMtimeMs = null;
+    cachedEnvFingerprint = null;
+  };
+
+  const ensureClientCacheFresh = (): void => {
+    const mtime = readConfigMtimeMs();
+    const envFp = readEnvFingerprint();
+    if (
+      cachedConfigMtimeMs !== null &&
+      (cachedConfigMtimeMs !== mtime || cachedEnvFingerprint !== envFp)
+    ) {
+      clientCache.clear();
+    }
+    cachedConfigMtimeMs = mtime;
+    cachedEnvFingerprint = envFp;
+  };
+
   return {
     getVersion(): string {
       return version;
@@ -163,6 +199,7 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
         apiUrl: input.apiUrl,
         setActive: input.setActive,
       });
+      invalidateClientCache();
       return {
         active: store.getActiveProfileName(),
         profile: toProfileSummary(saved),
@@ -171,11 +208,13 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
 
     async deleteProfile(name: string) {
       const result = store.deleteProfile(name);
+      invalidateClientCache();
       return { active: result.activeProfile };
     },
 
     async activateProfile(name: string) {
       const profile = store.setActiveProfile(name);
+      invalidateClientCache();
       return { active: profile.name };
     },
 
@@ -184,6 +223,7 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
         defaultLang: input.defaultLang,
         workspaceDir: input.workspaceDir,
       });
+      invalidateClientCache();
       return {
         defaultLang: updated.defaultLang || 'en',
         workspaceDir: updated.workspaceDir,
@@ -191,6 +231,7 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
     },
 
     async createClient(options) {
+      // Ad-hoc credentials (e.g. testProfile with unsaved keys) bypass cache
       if (options?.apiKey) {
         const storedSecret = options.profile
           ? store.getProfile(options.profile)?.apiSecret
@@ -208,8 +249,17 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
         );
       }
 
+      ensureClientCacheFresh();
+      const cacheKey = options?.profile?.trim() || '__default__';
+      const cached = clientCache.get(cacheKey);
+      if (cached) {
+        return cached;
+      }
+
       const client = store.createClient(options?.profile);
-      return wrapPolygonClient(client);
+      const wrapped = wrapPolygonClient(client);
+      clientCache.set(cacheKey, wrapped);
+      return wrapped;
     },
 
     async workspaceExists(dir: string): Promise<boolean> {

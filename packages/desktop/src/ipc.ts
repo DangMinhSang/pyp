@@ -6,9 +6,12 @@ import {
   sanitizeResourceFilename,
   tryDecodeUtf8Text,
   validateExternalUrl,
+  validateNativeThemeMode,
 } from './channels.js';
+import { prefetchProblemBundle } from './prefetch.js';
 import type {
   ActivateProfileResponse,
+  AppUpdateState,
   CallPolygonOptions,
   CallPolygonResponse,
   CoreRawCallResult,
@@ -16,15 +19,22 @@ import type {
   DesktopDialogApi,
   DesktopFsApi,
   DesktopHealthResponse,
+  DesktopNativeThemeApi,
   DesktopProfilesResponse,
   DesktopShellApi,
+  DesktopUpdaterApi,
   DownloadPolygonPayload,
   DownloadPolygonResponse,
   FileFilter,
   GetWorkspaceResponse,
   InitWorkspaceResponse,
+  InstallUpdateResult,
+  NativeThemeMode,
   PickFileOptions,
   PickFileResult,
+  PrefetchProblemBundle,
+  PrefetchProblemPayload,
+  PrefetchProgressEvent,
   PullWorkspacePayload,
   PullWorkspaceResponse,
   PushWorkspacePayload,
@@ -50,10 +60,13 @@ export interface IpcHandlerDeps {
   core: PypCoreAdapter;
   dialog: DesktopDialogApi;
   shell: DesktopShellApi;
+  nativeTheme?: DesktopNativeThemeApi;
+  updater?: DesktopUpdaterApi;
   fs?: DesktopFsApi;
   initialWorkspaceDir?: string;
   onLanguageChanged?: (lang: string) => void;
   onWorkspaceDirChanged?: (dir: string) => void;
+  onPrefetchProgress?: (ev: PrefetchProgressEvent) => void;
 }
 
 export interface DesktopIpcHandlers {
@@ -72,6 +85,7 @@ export interface DesktopIpcHandlers {
   callPolygon(method: string, options?: CallPolygonOptions): Promise<CallPolygonResponse>;
   uploadPolygon(method: string, payload: UploadPolygonPayload): Promise<UploadPolygonResponse>;
   downloadPolygon(method: string, payload?: DownloadPolygonPayload): Promise<DownloadPolygonResponse>;
+  prefetchProblem(payload: PrefetchProblemPayload): Promise<PrefetchProblemBundle>;
 
   getWorkspace(dir?: string): Promise<GetWorkspaceResponse>;
   initWorkspace(opts?: Record<string, unknown>): Promise<InitWorkspaceResponse>;
@@ -85,6 +99,12 @@ export interface DesktopIpcHandlers {
   saveFile(options: SaveFileOptions): Promise<SaveFileResult>;
   openPath(targetPath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+  setNativeTheme(theme: NativeThemeMode): Promise<void>;
+
+  getUpdateState(): Promise<AppUpdateState>;
+  checkForUpdates(): Promise<AppUpdateState>;
+  downloadUpdate(): Promise<AppUpdateState>;
+  installUpdate(): Promise<InstallUpdateResult>;
 }
 
 function extractErrorDetails(err: unknown): { message: string; comment?: string } {
@@ -466,6 +486,14 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       }
     },
 
+    async prefetchProblem(payload: PrefetchProblemPayload): Promise<PrefetchProblemBundle> {
+      if (!payload || !Number.isFinite(Number(payload.problemId)) || Number(payload.problemId) <= 0) {
+        throw new Error('Valid positive problemId is required for prefetchProblem');
+      }
+      const client = await core.createClient({ profile: payload.profile });
+      return prefetchProblemBundle(client, payload, deps.onPrefetchProgress);
+    },
+
     async getWorkspace(dir?: string): Promise<GetWorkspaceResponse> {
       const targetDir = resolveDir(dir);
       if (dir?.trim()) {
@@ -650,6 +678,52 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       const safeUrl = validateExternalUrl(url);
       await shell.openExternal(safeUrl);
     },
+
+    async setNativeTheme(theme: NativeThemeMode): Promise<void> {
+      const validTheme = validateNativeThemeMode(theme);
+      await deps.nativeTheme?.setTheme(validTheme);
+    },
+
+    async getUpdateState(): Promise<AppUpdateState> {
+      if (!deps.updater) {
+        return {
+          status: 'idle',
+          currentVersion: core.getVersion(),
+          isPackaged: false,
+          isPortable: false,
+        };
+      }
+      return deps.updater.getState();
+    },
+
+    async checkForUpdates(): Promise<AppUpdateState> {
+      if (!deps.updater) {
+        return {
+          status: 'error',
+          currentVersion: core.getVersion(),
+          error: 'Updater is not initialized',
+        };
+      }
+      return deps.updater.checkForUpdates();
+    },
+
+    async downloadUpdate(): Promise<AppUpdateState> {
+      if (!deps.updater) {
+        return {
+          status: 'error',
+          currentVersion: core.getVersion(),
+          error: 'Updater is not initialized',
+        };
+      }
+      return deps.updater.downloadUpdate();
+    },
+
+    async installUpdate(): Promise<InstallUpdateResult> {
+      if (!deps.updater) {
+        return { ok: false, error: 'Updater is not initialized' };
+      }
+      return deps.updater.installUpdate();
+    },
   };
 }
 
@@ -683,6 +757,9 @@ export function registerIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.DOWNLOAD_POLYGON, (_e, method: string, payload?: DownloadPolygonPayload) =>
     handlers.downloadPolygon(method, payload),
   );
+  ipcMain.handle(IPC_CHANNELS.PREFETCH_PROBLEM, (_e, payload: PrefetchProblemPayload) =>
+    handlers.prefetchProblem(payload),
+  );
 
   ipcMain.handle(IPC_CHANNELS.GET_WORKSPACE, (_e, dir?: string) => handlers.getWorkspace(dir));
   ipcMain.handle(IPC_CHANNELS.INIT_WORKSPACE, (_e, opts?: Record<string, unknown>) =>
@@ -706,4 +783,12 @@ export function registerIpcHandlers(
   ipcMain.handle(IPC_CHANNELS.SAVE_FILE, (_e, options: SaveFileOptions) => handlers.saveFile(options));
   ipcMain.handle(IPC_CHANNELS.OPEN_PATH, (_e, targetPath: string) => handlers.openPath(targetPath));
   ipcMain.handle(IPC_CHANNELS.OPEN_EXTERNAL, (_e, url: string) => handlers.openExternal(url));
+  ipcMain.handle(IPC_CHANNELS.SET_NATIVE_THEME, (_e, theme: NativeThemeMode) =>
+    handlers.setNativeTheme(theme),
+  );
+
+  ipcMain.handle(IPC_CHANNELS.UPDATER_GET_STATE, () => handlers.getUpdateState());
+  ipcMain.handle(IPC_CHANNELS.UPDATER_CHECK, () => handlers.checkForUpdates());
+  ipcMain.handle(IPC_CHANNELS.UPDATER_DOWNLOAD, () => handlers.downloadUpdate());
+  ipcMain.handle(IPC_CHANNELS.UPDATER_INSTALL, () => handlers.installUpdate());
 }

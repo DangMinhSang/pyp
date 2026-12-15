@@ -14,7 +14,10 @@
   - App UI & CLI localized in **5 languages**: Tiếng Việt (`vi`), English (`en`), 简体中文 (`zh`), 日本語 (`ja`), Русский (`ru`).
   - Native authoring & live KaTeX/Polygon-TeX preview for **24+ Polygon statement languages** with UTF-8 encoding end-to-end.
 - **Native Desktop IDE (`.exe`) + Ergonomic CLI (`pyp`)**
-  - Standalone Windows Desktop App (Electron + React + Tailwind + KaTeX) with native OS menus, folder/file/Save-As dialogs, and direct IPC to `@pyp/core` (no browser required).
+  - Standalone Windows Desktop App (Electron + React + Tailwind + KaTeX) with crisp Midnight Slate Dark & Light themes, native OS menus, folder/file/Save-As dialogs, and direct IPC to `@pyp/core` (no browser required).
+  - **Global Prefetch Cache & Live Progress Spinners**: Prefetch problem data across all endpoints in the background (`Prefetch All` or per-problem) for instant 0ms tab switching with clear dual-ring loading indicators.
+  - **Complete Sample Input & Output Preview**: Live Codeforces-style statement preview automatically fetches & caches both sample inputs and expected answers (`problem.testInput` / `problem.testAnswer`), and local workspaces persist answers in `tests/*.ans`.
+  - **Built-in In-App Auto-Updater**: Checks GitHub Releases directly from inside the Desktop App, streams updates with live progress, and installs automatically in both NSIS Installer and Portable `.exe` modes.
   - Full-featured CLI (`pyp`) for local authoring, scripted workflows, CI pipelines, and direct Polygon API invocation.
 
 ---
@@ -25,8 +28,8 @@
 
 Download the latest Windows installer or portable executable from [**GitHub Releases**](https://github.com/DangMinhSang/pyp/releases):
 
-- **NSIS Installer:** `PYP-Push-Your-Problem-1.0.0-x64-Setup.exe`
-- **Portable Executable:** `PYP-Push-Your-Problem-1.0.0-x64-Portable.exe`
+- **NSIS Installer:** `PYP-Push-Your-Problem-1.1.0-x64-Setup.exe`
+- **Portable Executable:** `PYP-Push-Your-Problem-1.1.0-x64-Portable.exe`
 
 ### Option 2 — Global CLI via npm
 
@@ -37,7 +40,7 @@ npm install -g pyp-polygon
 Or install directly from GitHub:
 
 ```bash
-npm install -g github:DangMinhSang/pyp#v1.0.0
+npm install -g github:DangMinhSang/pyp#v1.1.0
 ```
 
 Verify installation:
@@ -139,7 +142,7 @@ my-problem/
 │   ├── resource/             # Headers, testlib.h, IOI graders
 │   └── aux/                  # Auxiliary files
 ├── solutions/                # Official & stress solutions
-└── tests/                    # Manual test inputs (01.in, 02.in, ...)
+└── tests/                    # Manual test inputs & sample answers (01.in, 01.ans, ...)
 ```
 
 ---

@@ -154,6 +154,11 @@ export function buildApplicationMenuTemplate(
     label: t('desktop.menuHelp'),
     submenu: [
       {
+        label: t('updater.checkForUpdates'),
+        click: () => options.onAction('check-updates'),
+      },
+      { type: 'separator' },
+      {
         label: t('desktop.polygonApiDocs'),
         click: () => options.onOpenExternal('https://polygon.codeforces.com/docs/api'),
       },

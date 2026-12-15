@@ -1,17 +1,44 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { app, BrowserWindow, dialog, ipcMain, Menu, nativeImage, shell } from 'electron';
+import {
+  app,
+  BrowserWindow,
+  dialog,
+  ipcMain,
+  Menu,
+  nativeImage,
+  nativeTheme,
+  shell,
+} from 'electron';
 import { parseCliArgs } from './args.js';
-import { MENU_ACTION_CHANNEL, validateExternalUrl } from './channels.js';
+import {
+  MENU_ACTION_CHANNEL,
+  PREFETCH_PROGRESS_CHANNEL,
+  UPDATER_STATE_CHANNEL,
+  validateExternalUrl,
+} from './channels.js';
 import { createCoreAdapter } from './core-adapter.js';
 import { createIpcHandlers, registerIpcHandlers } from './ipc.js';
 import { buildApplicationMenuTemplate } from './menu.js';
-import type { DesktopDialogApi, DesktopShellApi, MenuAction } from './types.js';
+import { AppUpdater } from './updater.js';
+import type {
+  AppUpdateState,
+  DesktopDialogApi,
+  DesktopNativeThemeApi,
+  DesktopShellApi,
+  MenuAction,
+  NativeThemeMode,
+  PrefetchProgressEvent,
+  PypCoreAdapter,
+} from './types.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_TITLE = 'PYP — Push Your Problem';
+const DARK_BG = '#0b1120';
+const LIGHT_BG = '#f1f5f9';
 
 let mainWindow: BrowserWindow | null = null;
 let activeHandlers: ReturnType<typeof createIpcHandlers> | null = null;
@@ -59,7 +86,7 @@ function buildMissingUiFallbackHtml(searchedPath: string): string {
   <style>
     body {
       margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif;
-      background: #0b1120; color: #e2e8f0;
+      background: ${DARK_BG}; color: #e2e8f0;
       display: flex; align-items: center; justify-content: center; height: 100vh;
     }
     .card {
@@ -87,9 +114,30 @@ function buildMissingUiFallbackHtml(searchedPath: string): string {
   return `data:text/html;charset=utf-8,${encodeURIComponent(html)}`;
 }
 
+function applyNativeTheme(theme: NativeThemeMode): void {
+  nativeTheme.themeSource = theme;
+  const isDark =
+    theme === 'dark' || (theme === 'system' && nativeTheme.shouldUseDarkColors);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.setBackgroundColor(isDark ? DARK_BG : LIGHT_BG);
+  }
+}
+
 function sendMenuAction(action: MenuAction, payload?: unknown): void {
   if (mainWindow && !mainWindow.isDestroyed()) {
     mainWindow.webContents.send(MENU_ACTION_CHANNEL, action, payload);
+  }
+}
+
+function sendUpdaterState(state: AppUpdateState): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(UPDATER_STATE_CHANNEL, state);
+  }
+}
+
+function sendPrefetchProgress(ev: PrefetchProgressEvent): void {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send(PREFETCH_PROGRESS_CHANNEL, ev);
   }
 }
 
@@ -143,23 +191,27 @@ function installApplicationMenu(version: string): void {
 
 async function createMainWindow(options: {
   devUrl?: string;
-  smokeTest: boolean;
+  headlessMode: boolean;
+  captureMode: boolean;
   version: string;
 }): Promise<BrowserWindow> {
   const preloadPath = path.join(__dirname, 'preload.cjs');
   const iconPath = resolveIconPath();
   const icon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
+  const hideMenuBar = process.platform !== 'darwin';
 
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
     minWidth: 1024,
     minHeight: 680,
-    backgroundColor: '#0b1120',
+    useContentSize: options.captureMode,
+    backgroundColor: DARK_BG,
     title: APP_TITLE,
     icon: icon && !icon.isEmpty() ? icon : iconPath,
     show: false,
-    autoHideMenuBar: false,
+    paintWhenInitiallyHidden: true,
+    autoHideMenuBar: hideMenuBar,
     webPreferences: {
       preload: preloadPath,
       contextIsolation: true,
@@ -169,10 +221,14 @@ async function createMainWindow(options: {
     },
   });
 
+  if (hideMenuBar) {
+    win.setMenuBarVisibility(false);
+  }
+
   mainWindow = win;
 
-  // Prevent white flash on launch (unless running hidden smoke test)
-  if (!options.smokeTest) {
+  // Prevent white flash on launch (keep hidden during automated smoke/screenshot runs)
+  if (!options.headlessMode) {
     let shown = false;
     const showWin = () => {
       if (!shown && !win.isDestroyed()) {
@@ -241,12 +297,169 @@ async function createMainWindow(options: {
   return win;
 }
 
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function waitForStableFrame(win: BrowserWindow, extraMs = 450): Promise<void> {
+  await win.webContents.executeJavaScript(`
+    (async () => {
+      if (document.fonts && document.fonts.ready) {
+        await document.fonts.ready;
+      }
+      await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
+    })()
+  `);
+  await delay(extraMs);
+}
+
+async function clickSidebarTab(
+  win: BrowserWindow,
+  tabId: 'dashboard' | 'workspace' | 'statements' | 'settings',
+): Promise<boolean> {
+  if (tabId === 'settings') {
+    sendMenuAction('open-settings');
+  }
+  const clicked = (await win.webContents.executeJavaScript(`
+    (() => {
+      const tabId = ${JSON.stringify(tabId)};
+      const direct = document.querySelector(
+        '[data-tab="' + tabId + '"], [data-testid="nav-' + tabId + '"], [data-nav="' + tabId + '"]'
+      );
+      if (direct instanceof HTMLElement) {
+        direct.click();
+        return true;
+      }
+
+      const patterns = {
+        dashboard: /problems|danh sách bài|bài toán|题目|問題|задач|dashboard|bảng điều khiển/i,
+        workspace: /workspace|thư mục cục bộ|không gian|工作区|ワークスペース|рабоч/i,
+        statements: /statement|đề bài|题面|問題文|услови/i,
+        settings: /settings|cài đặt|设置|設定|настройки/i,
+      };
+      const navButtons = Array.from(document.querySelectorAll('aside nav button, nav button'));
+      const matched = navButtons.find((btn) => patterns[tabId].test(btn.textContent || ''));
+      if (matched instanceof HTMLElement) {
+        matched.click();
+        return true;
+      }
+
+      const fallbackIndex = { dashboard: 0, workspace: 1, statements: 2, settings: navButtons.length - 1 };
+      const idx = fallbackIndex[tabId];
+      const byIndex = navButtons[idx];
+      if (byIndex instanceof HTMLElement) {
+        byIndex.click();
+        return true;
+      }
+      return false;
+    })()
+  `)) as boolean;
+  return clicked;
+}
+
+async function ensureThemeMode(win: BrowserWindow, target: 'dark' | 'light'): Promise<void> {
+  const isCurrentlyDark = (await win.webContents.executeJavaScript(
+    `document.documentElement.classList.contains('dark')`,
+  )) as boolean;
+  if ((target === 'dark') !== isCurrentlyDark) {
+    sendMenuAction('toggle-theme');
+    await waitForStableFrame(win, 300);
+    const afterToggle = (await win.webContents.executeJavaScript(
+      `document.documentElement.classList.contains('dark')`,
+    )) as boolean;
+    if ((target === 'dark') !== afterToggle) {
+      await win.webContents.executeJavaScript(`
+        (() => {
+          const wantDark = ${JSON.stringify(target === 'dark')};
+          document.documentElement.classList.toggle('dark', wantDark);
+          try { localStorage.setItem('pyp-theme', wantDark ? 'dark' : 'light'); } catch {}
+        })()
+      `);
+    }
+  }
+  applyNativeTheme(target);
+}
+
+async function seedSampleWorkspaceForScreenshots(core: PypCoreAdapter): Promise<string> {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pyp-screenshot-ws-'));
+  await core.initWorkspace(tmpDir, {
+    name: 'Shortest Path on Weighted Tree',
+    languages: ['vi', 'en', 'zh'],
+    timeLimit: 2000,
+    memoryLimit: 256,
+    interactive: false,
+  });
+  return tmpDir;
+}
+
+async function captureDesktopScreenshots(
+  win: BrowserWindow,
+  outDir: string,
+  consoleErrors: string[],
+): Promise<Array<{ name: string; path: string; bytes: number; width: number; height: number }>> {
+  fs.mkdirSync(outDir, { recursive: true });
+  win.setContentSize(1440, 900);
+  await waitForStableFrame(win, 600);
+
+  const captured: Array<{ name: string; path: string; bytes: number; width: number; height: number }> = [];
+
+  const captureOne = async (fileName: string, settleMs = 850) => {
+    await waitForStableFrame(win, settleMs);
+    const img = await win.webContents.capturePage();
+    const png = img.toPNG();
+    const size = img.getSize();
+    const outPath = path.join(outDir, fileName);
+    fs.writeFileSync(outPath, png);
+    captured.push({
+      name: fileName,
+      path: outPath,
+      bytes: png.length,
+      width: size.width,
+      height: size.height,
+    });
+  };
+
+  // Dark mode captures
+  await ensureThemeMode(win, 'dark');
+  await clickSidebarTab(win, 'dashboard');
+  await captureOne('dashboard-dark.png');
+
+  await clickSidebarTab(win, 'settings');
+  await captureOne('settings-dark.png');
+
+  await clickSidebarTab(win, 'workspace');
+  await captureOne('workspace-dark.png');
+
+  await clickSidebarTab(win, 'statements');
+  await captureOne('statements-dark.png');
+
+  // Light mode captures
+  await ensureThemeMode(win, 'light');
+  await captureOne('statements-light.png');
+
+  await clickSidebarTab(win, 'dashboard');
+  await captureOne('dashboard-light.png');
+
+  if (consoleErrors.length > 0) {
+    // Kept in summary JSON for verifier visibility
+  }
+
+  return captured;
+}
+
 async function bootstrap(): Promise<void> {
   const cliArgs = parseCliArgs(process.argv.slice(1), process.env, process.cwd());
   const core = createCoreAdapter();
   const version = core.getVersion();
+  const isCaptureMode = Boolean(cliArgs.captureScreenshotsDir);
+  const headlessMode = cliArgs.smokeTest || isCaptureMode;
+
+  // Start with dark native chrome matching our default dark Midnight Slate palette
+  nativeTheme.themeSource = 'dark';
 
   let savedWorkspaceDir: string | undefined;
+  let tempScreenshotWorkspace: string | undefined;
+
   try {
     const state = await core.getProfilesState();
     if (state.defaultLang) {
@@ -257,6 +470,14 @@ async function bootstrap(): Promise<void> {
     }
   } catch {
     // Default to 'en' if profile store is unreadable
+  }
+
+  if (isCaptureMode && !cliArgs.workspaceDir) {
+    try {
+      tempScreenshotWorkspace = await seedSampleWorkspaceForScreenshots(core);
+    } catch {
+      // Proceed even if sample seeding fails
+    }
   }
 
   const dialogApi: DesktopDialogApi = {
@@ -279,26 +500,91 @@ async function bootstrap(): Promise<void> {
     openExternal: (url) => shell.openExternal(url),
   };
 
+  const nativeThemeApi: DesktopNativeThemeApi = {
+    setTheme: (theme) => applyNativeTheme(theme),
+  };
+
+  const updater = new AppUpdater({
+    currentVersion: version,
+    isPackaged: app.isPackaged,
+    isPortable: Boolean(process.env.PORTABLE_EXECUTABLE_FILE),
+    portableExecutableFile: process.env.PORTABLE_EXECUTABLE_FILE,
+    onStateChange: (state) => sendUpdaterState(state),
+    onQuit: () => app.quit(),
+    revealInFolder: (filePath) => {
+      shell.showItemInFolder(filePath);
+    },
+    openExternal: async (url) => {
+      const safe = validateExternalUrl(url);
+      await shell.openExternal(safe);
+    },
+  });
+
   const handlers = createIpcHandlers({
     core,
     dialog: dialogApi,
     shell: shellApi,
-    initialWorkspaceDir: cliArgs.workspaceDir ?? savedWorkspaceDir,
+    nativeTheme: nativeThemeApi,
+    updater,
+    initialWorkspaceDir: tempScreenshotWorkspace ?? cliArgs.workspaceDir ?? savedWorkspaceDir,
     onLanguageChanged: (lang) => {
       currentLang = lang;
       installApplicationMenu(version);
     },
+    onPrefetchProgress: (ev) => sendPrefetchProgress(ev),
   });
   activeHandlers = handlers;
 
   registerIpcHandlers(ipcMain, handlers);
   installApplicationMenu(version);
 
+  const consoleErrors: string[] = [];
+
   const win = await createMainWindow({
     devUrl: cliArgs.devUrl,
-    smokeTest: cliArgs.smokeTest,
+    headlessMode,
+    captureMode: isCaptureMode,
     version,
   });
+
+  win.webContents.on('console-message', (details) => {
+    // Electron 35+ WebContentsConsoleMessageEventParams object
+    const level = (details as unknown as { level?: string | number }).level;
+    const message = (details as unknown as { message?: string }).message ?? '';
+    const lineNumber = (details as unknown as { lineNumber?: number }).lineNumber ?? 0;
+    const sourceId = (details as unknown as { sourceId?: string }).sourceId ?? '';
+    if (level === 'error' || level === 3) {
+      consoleErrors.push(`[console.error] ${message} (${sourceId}:${lineNumber})`);
+    }
+  });
+
+  if (cliArgs.captureScreenshotsDir) {
+    try {
+      const files = await captureDesktopScreenshots(
+        win,
+        cliArgs.captureScreenshotsDir,
+        consoleErrors,
+      );
+      const summary = {
+        ok: files.length === 6 && files.every((f) => f.bytes > 0) && consoleErrors.length === 0,
+        outDir: cliArgs.captureScreenshotsDir,
+        files,
+        consoleErrors,
+      };
+      process.stdout.write(`${JSON.stringify(summary, null, 2)}\n`);
+      if (tempScreenshotWorkspace) {
+        fs.rmSync(tempScreenshotWorkspace, { recursive: true, force: true });
+      }
+      app.exit(summary.ok ? 0 : 1);
+    } catch (err) {
+      if (tempScreenshotWorkspace) {
+        fs.rmSync(tempScreenshotWorkspace, { recursive: true, force: true });
+      }
+      process.stderr.write(`Screenshot capture failed: ${String(err)}\n`);
+      app.exit(1);
+    }
+    return;
+  }
 
   if (cliArgs.smokeTest) {
     try {
@@ -310,10 +596,13 @@ async function bootstrap(): Promise<void> {
           }
           const health = await bridge.getHealth();
           const methods = await bridge.getMethods();
+          const updateState = await bridge.getUpdateState();
+          await bridge.setNativeTheme('dark');
           return {
-            ok: Boolean(health && health.ok && health.isDesktop === true),
+            ok: Boolean(health && health.ok && health.isDesktop === true && updateState && updateState.currentVersion),
             platform: bridge.platform,
             health,
+            updateStatus: updateState.status,
             methodCount: Array.isArray(methods) ? methods.length : 0,
             title: document.title,
           };
@@ -325,14 +614,22 @@ async function bootstrap(): Promise<void> {
       process.stderr.write(`Smoke test failed: ${String(err)}\n`);
       app.exit(1);
     }
+    return;
   }
+
+  // Trigger a silent background update check 5s after startup (skipped in smoke/screenshot modes)
+  const startupCheckTimer = setTimeout(() => {
+    void updater.checkForUpdates({ silent: true });
+  }, 5000);
+  startupCheckTimer.unref?.();
 }
 
 app.setName(APP_TITLE);
 
-// Single-instance lock (skipped during isolated smoke tests)
+// Single-instance lock (skipped during isolated smoke/screenshot runs)
 const cliPreview = parseCliArgs(process.argv.slice(1), process.env, process.cwd());
-const hasLock = cliPreview.smokeTest ? true : app.requestSingleInstanceLock();
+const isIsolatedRun = cliPreview.smokeTest || Boolean(cliPreview.captureScreenshotsDir);
+const hasLock = isIsolatedRun ? true : app.requestSingleInstanceLock();
 
 if (!hasLock) {
   app.quit();
@@ -371,7 +668,8 @@ if (!hasLock) {
       const core = createCoreAdapter();
       void createMainWindow({
         devUrl: cliArgs.devUrl,
-        smokeTest: false,
+        headlessMode: false,
+        captureMode: false,
         version: core.getVersion(),
       });
     }

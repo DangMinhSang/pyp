@@ -101,6 +101,7 @@ describe('@pyp/i18n — UI & CLI locales', () => {
       'api.',
       'cli.',
       'desktop.',
+      'updater.',
     ];
     for (const prefix of requiredPrefixes) {
       const matching = enKeys.filter((k) => k.startsWith(prefix));
@@ -131,6 +132,33 @@ describe('@pyp/i18n — UI & CLI locales', () => {
     );
     expect(t('ja', 'auth.connectionOk', { count: 7 })).toContain('7');
     expect(t('ru', 'tests.testSaved', { index: 12 })).toContain('12');
+
+    // Prefetch & loading keys
+    expect(t('en', 'problems.fetchingProblem', { id: 12345, loaded: 10, total: 16 })).toBe(
+      'Fetching problem #12345 (10/16)...',
+    );
+    expect(t('vi', 'problems.fetchingProblem', { id: 12345, loaded: 10, total: 16 })).toBe(
+      'Đang tải dữ liệu bài #12345 (10/16)...',
+    );
+    expect(t('vi', 'problems.prefetchingAll', { done: 4, total: 12 })).toBe(
+      'Đang tải trước 4/12...',
+    );
+    expect(t('vi', 'problems.prefetchDone', { count: 8 })).toBe(
+      'Đã tải sẵn 8 bài vào bộ nhớ đệm',
+    );
+    expect(t('en', 'common.fetching')).toBe('Fetching data...');
+    expect(t('vi', 'common.instantCache')).toBe('Hiển thị tức thì từ bộ nhớ đệm');
+
+    // In-app updater keys
+    expect(t('en', 'updater.available', { version: '1.1.0' })).toBe(
+      'New version v1.1.0 is available!',
+    );
+    expect(t('vi', 'updater.downloading', { percent: 45 })).toBe(
+      'Đang tải bản cập nhật (45%)...',
+    );
+    expect(t('zh', 'updater.downloaded', { version: '1.2.0' })).toContain('1.2.0');
+    expect(t('ja', 'updater.upToDate', { version: '1.0.0' })).toContain('1.0.0');
+    expect(t('ru', 'updater.checkFailed', { error: 'timeout' })).toContain('timeout');
   });
 
   it('handles locale resolution, translator factory, and fallbacks gracefully', () => {

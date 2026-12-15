@@ -62,6 +62,7 @@ describe('Local Problem Workspace & Polygon Pull/Push Sync', () => {
     expect(fs.existsSync(path.join(dirJson, 'statements', 'chinese', 'legend.tex'))).toBe(true);
     expect(fs.existsSync(path.join(dirJson, 'solutions', 'main.cpp'))).toBe(true);
     expect(fs.existsSync(path.join(dirJson, 'tests', '01.in'))).toBe(true);
+    expect(fs.existsSync(path.join(dirJson, 'tests', '01.ans'))).toBe(true);
 
     // Save binary statement resource and reject path traversal
     const pngBytes = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
@@ -80,6 +81,7 @@ describe('Local Problem Workspace & Polygon Pull/Push Sync', () => {
     expect(loaded.statements.russian.legend).toContain('Даны два целых числа');
     expect(loaded.resources.map((r) => r.name)).toEqual(['figure.png']);
     expect(loaded.tests[0].input).toBe('2 3\n');
+    expect(loaded.tests[0].answer).toBe('5\n');
 
     // YAML manifest format round-trip
     const dirYaml = makeTempDir('pyp-ws-yaml-');
@@ -179,7 +181,13 @@ describe('Local Problem Workspace & Polygon Pull/Push Sync', () => {
     vi.spyOn(client, 'problemScript').mockResolvedValue('gen 1 > 2\n');
     vi.spyOn(client, 'problemTests').mockResolvedValue([
       { index: 1, manual: true, input: '2 1\n1 2 5\n', useInStatements: true, group: 'g1', points: 10 },
+      { index: 2, manual: false, scriptLine: 'gen 1', useInStatements: true, group: 'g1', points: 10 },
+      { index: 3, manual: false, scriptLine: 'gen 2', useInStatements: false, group: 'g1', points: 10 },
     ]);
+    const testInputSpy = vi.spyOn(client, 'problemTestInput').mockResolvedValue('3 2\n1 2 4\n2 3 6\n');
+    const testAnswerSpy = vi.spyOn(client, 'problemTestAnswer').mockImplementation(async ({ testIndex }) => {
+      return testIndex === 1 ? '5\n' : '10\n';
+    });
     vi.spyOn(client, 'problemViewTestGroup').mockResolvedValue([
       { name: 'g1', pointsPolicy: 'COMPLETE_GROUP', feedbackPolicy: 'POINTS', dependencies: [] },
     ]);
@@ -193,6 +201,18 @@ describe('Local Problem Workspace & Polygon Pull/Push Sync', () => {
     expect(pulled.resources.map((r) => r.name)).toEqual(['graph.png']);
     expect(fs.readFileSync(path.join(dir, 'resources', 'graph.png')).equals(pngBytes)).toBe(true);
     expect(pulled.files.source[0].content).toBe('// generator\n');
+    // Sample test answers & missing generated sample inputs fetched and persisted to .in / .ans
+    expect(testInputSpy).toHaveBeenCalledTimes(1);
+    expect(testInputSpy).toHaveBeenCalledWith(expect.objectContaining({ testIndex: 2 }));
+    expect(testAnswerSpy).toHaveBeenCalledTimes(2);
+    expect(fs.readFileSync(path.join(dir, 'tests', '01.ans'), 'utf8')).toBe('5\n');
+    expect(fs.readFileSync(path.join(dir, 'tests', '02.in'), 'utf8')).toBe('3 2\n1 2 4\n2 3 6\n');
+    expect(fs.readFileSync(path.join(dir, 'tests', '02.ans'), 'utf8')).toBe('10\n');
+    const reloadedPulled = await loadProblemWorkspace(dir);
+    expect(reloadedPulled.tests[0].answer).toBe('5\n');
+    expect(reloadedPulled.tests[1].input).toBe('3 2\n1 2 4\n2 3 6\n');
+    expect(reloadedPulled.tests[1].answer).toBe('10\n');
+    expect(reloadedPulled.tests[2].answer).toBeUndefined();
     expect(pulled.solutions[0].name).toBe('sol.cpp');
     expect(pulled.groupsEnabled).toBe(true);
     expect(pulled.pointsEnabled).toBe(true);

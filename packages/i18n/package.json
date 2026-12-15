@@ -1,6 +1,6 @@
 {
   "name": "@pyp/i18n",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Zero-dependency multi-language UI, CLI, and Polygon statement internationalization for PYP (Push Your Problem)",
   "type": "module",
   "main": "./dist/index.js",

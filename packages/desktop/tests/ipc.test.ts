@@ -6,9 +6,12 @@ import { parseCliArgs } from '../src/args.js';
 import {
   IPC_CHANNELS,
   MENU_ACTION_CHANNEL,
+  PREFETCH_PROGRESS_CHANNEL,
+  UPDATER_STATE_CHANNEL,
   sanitizeResourceFilename,
   tryDecodeUtf8Text,
   validateExternalUrl,
+  validateNativeThemeMode,
 } from '../src/channels.js';
 import { createIpcHandlers, registerIpcHandlers } from '../src/ipc.js';
 import { buildApplicationMenuTemplate } from '../src/menu.js';
@@ -16,6 +19,7 @@ import type {
   CoreClientHandle,
   DesktopDialogApi,
   DesktopFsApi,
+  DesktopNativeThemeApi,
   DesktopShellApi,
   MenuAction,
   PypCoreAdapter,
@@ -130,6 +134,10 @@ function createMockHarness(overrides?: {
     ...overrides?.shell,
   };
 
+  const nativeTheme: DesktopNativeThemeApi = {
+    setTheme: vi.fn(),
+  };
+
   const files = new Map<string, Buffer>();
   const fsApi: DesktopFsApi = {
     mkdir: vi.fn(async () => undefined),
@@ -146,18 +154,33 @@ function createMockHarness(overrides?: {
 
   const onLanguageChanged = vi.fn();
   const onWorkspaceDirChanged = vi.fn();
+  const onPrefetchProgress = vi.fn();
 
   const handlers = createIpcHandlers({
     core,
     dialog,
     shell,
+    nativeTheme,
     fs: fsApi,
     initialWorkspaceDir: overrides?.initialWorkspaceDir ?? path.resolve('/tmp/pyp-workspace'),
     onLanguageChanged,
     onWorkspaceDirChanged,
+    onPrefetchProgress,
   });
 
-  return { handlers, core, client, dialog, shell, fsApi, files, onLanguageChanged, onWorkspaceDirChanged };
+  return {
+    handlers,
+    core,
+    client,
+    dialog,
+    shell,
+    nativeTheme,
+    fsApi,
+    files,
+    onLanguageChanged,
+    onWorkspaceDirChanged,
+    onPrefetchProgress,
+  };
 }
 
 describe('@pyp/desktop IPC handlers', () => {
@@ -456,6 +479,18 @@ describe('@pyp/desktop IPC handlers', () => {
     await expect(handlers.openExternal('javascript:alert(1)')).rejects.toThrow(/Blocked unsafe URL protocol/i);
   });
 
+  it('syncs native OS theme via setNativeTheme and rejects invalid modes', async () => {
+    const { handlers, nativeTheme } = createMockHarness();
+    await handlers.setNativeTheme('dark');
+    await handlers.setNativeTheme('light');
+    await handlers.setNativeTheme('system');
+    expect(nativeTheme.setTheme).toHaveBeenNthCalledWith(1, 'dark');
+    expect(nativeTheme.setTheme).toHaveBeenNthCalledWith(2, 'light');
+    expect(nativeTheme.setTheme).toHaveBeenNthCalledWith(3, 'system');
+
+    await expect(handlers.setNativeTheme('neon' as 'dark')).rejects.toThrow(/Invalid native theme mode/i);
+  });
+
   it('registers every IPC_CHANNELS entry cleanly on ipcMain', () => {
     const { handlers } = createMockHarness();
     const registered = new Map<string, (...args: unknown[]) => unknown>();
@@ -482,23 +517,141 @@ describe('@pyp/desktop IPC handlers', () => {
       expect(preloadSrc).toContain(`'${channel}'`);
     }
     expect(preloadSrc).toContain(`'${MENU_ACTION_CHANNEL}'`);
+    expect(preloadSrc).toContain(`'${UPDATER_STATE_CHANNEL}'`);
+    expect(preloadSrc).toContain(`'${PREFETCH_PROGRESS_CHANNEL}'`);
+  });
+
+  it('prefetches all 16 endpoints + missing sample testInput/testAnswer via sliding-window concurrency pool', async () => {
+    let activeCalls = 0;
+    let peakConcurrency = 0;
+    const calledMethods: string[] = [];
+
+    const { handlers, onPrefetchProgress } = createMockHarness({
+      client: {
+        callRaw: vi.fn(async (method: string, params?: Record<string, unknown>) => {
+          calledMethods.push(method);
+          activeCalls++;
+          peakConcurrency = Math.max(peakConcurrency, activeCalls);
+          await new Promise((r) => setTimeout(r, 8));
+          activeCalls--;
+
+          switch (method) {
+            case 'problem.info':
+              return { kind: 'json' as const, data: { timeLimit: 2000, memoryLimit: 256, interactive: false } };
+            case 'problem.statements':
+              return { kind: 'json' as const, data: { vietnamese: { name: 'Bài A', legend: 'Cho $n$' } } };
+            case 'problem.statementResources':
+              return { kind: 'json' as const, data: [{ name: 'fig.png', length: 120 }] };
+            case 'problem.tests':
+              return {
+                kind: 'json' as const,
+                data: [
+                  // Sample 1: manual with inline input, missing output -> should only fetch testAnswer
+                  { index: 1, manual: true, input: '2 3\n', useInStatements: true },
+                  // Sample 2: generated, missing both input & output -> should fetch testInput & testAnswer
+                  { index: 2, manual: false, useInStatements: true },
+                  // Sample 3: both inline -> zero extra fetches
+                  {
+                    index: 3,
+                    manual: true,
+                    useInStatements: true,
+                    inputForStatement: '10 20\n',
+                    outputForStatement: '30\n',
+                  },
+                  // Non-sample -> ignored for sampleTests
+                  { index: 4, manual: false, useInStatements: false },
+                ],
+              };
+            case 'problem.testInput':
+              return { kind: 'text' as const, text: `input-${params?.testIndex}\n` };
+            case 'problem.testAnswer':
+              return { kind: 'text' as const, text: `answer-${params?.testIndex}\n` };
+            case 'problem.script':
+              return { kind: 'text' as const, text: 'gen 1 > 2\n' };
+            case 'problem.viewGeneralDescription':
+              return { kind: 'text' as const, text: 'General desc' };
+            case 'problem.viewGeneralTutorial':
+              return { kind: 'text' as const, text: 'General tut' };
+            case 'problem.viewTags':
+              return { kind: 'json' as const, data: ['dp', 'graphs'] };
+            case 'problem.files':
+              return { kind: 'json' as const, data: { sourceFiles: [], resourceFiles: [], auxFiles: [] } };
+            case 'problem.solutions':
+              return { kind: 'json' as const, data: [{ name: 'main.cpp', tag: 'MA' }] };
+            case 'problem.checker':
+              return { kind: 'text' as const, text: 'std::ncmp.cpp' };
+            case 'problem.validator':
+              return { kind: 'text' as const, text: 'val.cpp' };
+            case 'problem.validatorTests':
+              return { kind: 'json' as const, data: [] };
+            case 'problem.interactor':
+              return { kind: 'text' as const, text: '' };
+            case 'problem.viewTestGroup':
+              throw new Error('Groups are not enabled');
+            case 'problem.packages':
+              return { kind: 'json' as const, data: [{ id: 1, state: 'READY' }] };
+            default:
+              return { kind: 'json' as const, data: {} };
+          }
+        }),
+      },
+    });
+
+    const bundle = await handlers.prefetchProblem({ problemId: 500, concurrency: 6 });
+
+    expect(bundle.problemId).toBe(500);
+    expect(typeof bundle.loadedAt).toBe('number');
+    expect(bundle.info).toEqual({ timeLimit: 2000, memoryLimit: 256, interactive: false });
+    expect(bundle.statements).toEqual({ vietnamese: { name: 'Bài A', legend: 'Cho $n$' } });
+    expect(bundle.tags).toEqual(['dp', 'graphs']);
+    expect(bundle.checker).toBe('std::ncmp.cpp');
+    expect(bundle.packages).toEqual([{ id: 1, state: 'READY' }]);
+    // Optional endpoint failure tolerated cleanly without breaking bundle
+    expect(bundle.testGroups).toBeUndefined();
+
+    // Exact sampleTests resolution (inline + fetched testInput/testAnswer)
+    expect(bundle.sampleTests).toEqual([
+      { index: 1, input: '2 3\n', output: 'answer-1\n' },
+      { index: 2, input: 'input-2\n', output: 'answer-2\n' },
+      { index: 3, input: '10 20\n', output: '30\n' },
+    ]);
+
+    // 16 core endpoints + 3 missing sample fetches (test1 answer, test2 input, test2 answer) = 19 total calls
+    expect(calledMethods).toHaveLength(19);
+    expect(peakConcurrency).toBeGreaterThan(1);
+    expect(peakConcurrency).toBeLessThanOrEqual(6);
+
+    // Progress emitted at start & final completion (19/19)
+    expect(onPrefetchProgress).toHaveBeenCalled();
+    const lastProgress = onPrefetchProgress.mock.calls.at(-1)?.[0];
+    expect(lastProgress).toEqual({ problemId: 500, loadedCount: 19, totalCount: 19 });
   });
 });
 
 describe('@pyp/desktop utilities & menu', () => {
-  it('parses CLI arguments (--dir, -d, --dir=, --dev-url, --smoke-test, env overrides)', () => {
-    const args1 = parseCliArgs(['.', '--dir', './my-prob', '--dev-url', 'http://localhost:5173', '--smoke-test'], {}, '/work');
+  it('parses CLI arguments (--dir, -d, --dir=, --dev-url, --smoke-test, --capture-screenshots, env overrides)', () => {
+    const args1 = parseCliArgs(
+      ['.', '--dir', './my-prob', '--dev-url', 'http://localhost:5173', '--smoke-test', '--capture-screenshots', './shots'],
+      {},
+      '/work',
+    );
     expect(args1).toEqual({
       workspaceDir: path.resolve('/work', './my-prob'),
       devUrl: 'http://localhost:5173',
       smokeTest: true,
+      captureScreenshotsDir: path.resolve('/work', './shots'),
     });
 
-    const args2 = parseCliArgs(['--dir=/abs/path'], { PYP_DEV_URL: 'http://127.0.0.1:5173' }, '/work');
+    const args2 = parseCliArgs(
+      ['--dir=/abs/path', '--capture-screenshots=/abs/shots'],
+      { PYP_DEV_URL: 'http://127.0.0.1:5173' },
+      '/work',
+    );
     expect(args2).toEqual({
       workspaceDir: path.resolve('/work', '/abs/path'),
       devUrl: 'http://127.0.0.1:5173',
       smokeTest: false,
+      captureScreenshotsDir: path.resolve('/work', '/abs/shots'),
     });
 
     const args3 = parseCliArgs([], { PYP_WORKSPACE_DIR: './from-env', PYP_SMOKE_TEST: '1' }, '/work');
@@ -506,14 +659,19 @@ describe('@pyp/desktop utilities & menu', () => {
       workspaceDir: path.resolve('/work', './from-env'),
       devUrl: undefined,
       smokeTest: true,
+      captureScreenshotsDir: undefined,
     });
   });
 
-  it('validates external URLs, resource filenames, and UTF-8 detection helpers', () => {
+  it('validates external URLs, resource filenames, native theme modes, and UTF-8 detection helpers', () => {
     expect(validateExternalUrl('https://codeforces.com')).toBe('https://codeforces.com/');
     expect(() => validateExternalUrl('cmd://evil')).toThrow(/Blocked unsafe URL/);
     expect(sanitizeResourceFilename('figure_1.png')).toBe('figure_1.png');
     expect(() => sanitizeResourceFilename('../secret.key')).toThrow();
+    expect(validateNativeThemeMode('dark')).toBe('dark');
+    expect(validateNativeThemeMode('light')).toBe('light');
+    expect(validateNativeThemeMode('system')).toBe('system');
+    expect(() => validateNativeThemeMode('blue')).toThrow(/Invalid native theme mode/);
     expect(tryDecodeUtf8Text(Buffer.from('Hello UTF-8', 'utf8'))).toBe('Hello UTF-8');
     expect(tryDecodeUtf8Text(Buffer.from([0x01, 0x00, 0x02]))).toBeUndefined();
   });
@@ -551,6 +709,7 @@ describe('@pyp/desktop utilities & menu', () => {
     expect(actionNames).toContain('push-polygon');
     expect(actionNames).toContain('open-settings');
     expect(actionNames).toContain('toggle-theme');
+    expect(actionNames).toContain('check-updates');
     expect(actions).toContainEqual(['set-language', 'vi']);
     expect(actions).toContainEqual(['set-language', 'en']);
     expect(actions).toContainEqual(['set-language', 'zh']);

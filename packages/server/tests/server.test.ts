@@ -346,7 +346,7 @@ describe('@pyp/server REST API integration', () => {
     expect(res.status).toBe(200);
     const data = (await res.json()) as Record<string, unknown>;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe('1.0.0');
+    expect(data.version).toBe('1.1.0');
     expect(data.activeProfile).toBeNull();
     expect(data.workspaceDir).toBe(workspaceDir);
   });

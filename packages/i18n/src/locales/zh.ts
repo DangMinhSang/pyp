@@ -76,6 +76,8 @@ export const zh: TranslationDict = {
   'common.unsavedChanges': '您有尚未保存的更改。',
   'common.bytes': '{count} 字节',
   'common.itemsCount': '{count} 项',
+  'common.fetching': '正在获取数据...',
+  'common.instantCache': '已从缓存即时加载',
 
   // auth.*
   'auth.title': 'Polygon API 凭据',
@@ -135,6 +137,14 @@ export const zh: TranslationDict = {
   'problems.noProblems': '未找到符合条件的题目。',
   'problems.openById': '按 ID 打开',
   'problems.openByIdPlaceholder': '题目 ID（例如 123456）',
+  'problems.fetchingList': '正在从 Polygon 获取题目列表...',
+  'problems.fetchingProblem': '正在获取题目 #{id}（{loaded}/{total}）...',
+  'problems.prefetchAll': '全部预加载',
+  'problems.prefetchingAll': '正在预加载 {done}/{total}...',
+  'problems.prefetchStop': '停止',
+  'problems.cachedReady': '已缓存',
+  'problems.refreshProblem': '重新加载全部数据',
+  'problems.prefetchDone': '已预加载 {count} 道题目到缓存',
 
   // info.*
   'info.title': '基本信息与元数据',
@@ -455,4 +465,24 @@ export const zh: TranslationDict = {
   'desktop.exit': '退出',
   'desktop.appMode': '桌面应用',
   'desktop.launching': '正在启动 PYP 桌面应用...',
+
+  // updater.*
+  'updater.title': '软件更新',
+  'updater.currentVersion': '当前版本',
+  'updater.latestVersion': '最新版本',
+  'updater.checkForUpdates': '检查更新',
+  'updater.checking': '正在检查更新...',
+  'updater.upToDate': '您使用的已是最新版本（v{version}）。',
+  'updater.available': '发现新版本 v{version}！',
+  'updater.badgeAvailable': '更新 v{version}',
+  'updater.downloadNow': '下载更新',
+  'updater.downloading': '正在下载更新（{percent}%）...',
+  'updater.downloaded': '更新 v{version} 已准备就绪，可以安装。',
+  'updater.installAndRestart': '安装并重启',
+  'updater.installing': '正在启动安装程序...',
+  'updater.releaseNotes': '更新内容',
+  'updater.viewOnGithub': '在 GitHub 上查看',
+  'updater.portableMode': '便携版模式（自动替换 .exe）',
+  'updater.installerMode': '安装版模式（NSIS 安装程序）',
+  'updater.checkFailed': '检查更新失败：{error}',
 };

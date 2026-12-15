@@ -24,7 +24,7 @@ import {
 } from '@pyp/core';
 import { coerceParamValue, inferDownloadMeta, resolveDefaultStaticDir, sanitizeFilename } from './utils.js';
 
-export const SERVER_VERSION = '1.0.0';
+export const SERVER_VERSION = '1.1.0';
 
 export interface ServerOptions {
   /** Port to listen on when using `startServer` (default: 3847). */

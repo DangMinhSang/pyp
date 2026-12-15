@@ -1,6 +1,6 @@
 {
   "name": "pyp-polygon",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "PYP — Push Your Problem: Complete multi-language SDK, CLI & Desktop IDE for the Codeforces Polygon API",
   "keywords": [
     "codeforces",

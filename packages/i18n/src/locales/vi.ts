@@ -76,6 +76,8 @@ export const vi: TranslationDict = {
   'common.unsavedChanges': 'Bạn có thay đổi chưa được lưu.',
   'common.bytes': '{count} byte',
   'common.itemsCount': '{count} mục',
+  'common.fetching': 'Đang tải dữ liệu...',
+  'common.instantCache': 'Hiển thị tức thì từ bộ nhớ đệm',
 
   // auth.*
   'auth.title': 'Thông tin xác thực Polygon API',
@@ -135,6 +137,14 @@ export const vi: TranslationDict = {
   'problems.noProblems': 'Không tìm thấy bài tập nào phù hợp.',
   'problems.openById': 'Mở theo ID',
   'problems.openByIdPlaceholder': 'ID bài tập (VD: 123456)',
+  'problems.fetchingList': 'Đang tải danh sách bài từ Polygon...',
+  'problems.fetchingProblem': 'Đang tải dữ liệu bài #{id} ({loaded}/{total})...',
+  'problems.prefetchAll': 'Tải trước tất cả',
+  'problems.prefetchingAll': 'Đang tải trước {done}/{total}...',
+  'problems.prefetchStop': 'Dừng',
+  'problems.cachedReady': 'Đã tải sẵn',
+  'problems.refreshProblem': 'Tải lại toàn bộ',
+  'problems.prefetchDone': 'Đã tải sẵn {count} bài vào bộ nhớ đệm',
 
   // info.*
   'info.title': 'Thông tin chung & Siêu dữ liệu',
@@ -455,4 +465,24 @@ export const vi: TranslationDict = {
   'desktop.exit': 'Thoát',
   'desktop.appMode': 'Ứng dụng Desktop',
   'desktop.launching': 'Đang khởi chạy ứng dụng PYP Desktop...',
+
+  // updater.*
+  'updater.title': 'Cập nhật ứng dụng',
+  'updater.currentVersion': 'Phiên bản hiện tại',
+  'updater.latestVersion': 'Phiên bản mới nhất',
+  'updater.checkForUpdates': 'Kiểm tra cập nhật',
+  'updater.checking': 'Đang kiểm tra bản cập nhật...',
+  'updater.upToDate': 'Bạn đang dùng phiên bản mới nhất (v{version}).',
+  'updater.available': 'Đã có phiên bản mới v{version}!',
+  'updater.badgeAvailable': 'Cập nhật v{version}',
+  'updater.downloadNow': 'Tải bản cập nhật',
+  'updater.downloading': 'Đang tải bản cập nhật ({percent}%)...',
+  'updater.downloaded': 'Bản cập nhật v{version} đã sẵn sàng cài đặt.',
+  'updater.installAndRestart': 'Cài đặt & Khởi động lại',
+  'updater.installing': 'Đang khởi chạy trình cài đặt...',
+  'updater.releaseNotes': 'Có gì mới',
+  'updater.viewOnGithub': 'Xem trên GitHub',
+  'updater.portableMode': 'Bản Portable (tự động thay thế .exe)',
+  'updater.installerMode': 'Bản cài đặt (trình cài đặt NSIS)',
+  'updater.checkFailed': 'Kiểm tra cập nhật thất bại: {error}',
 };

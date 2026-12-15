@@ -76,6 +76,8 @@ export const ja: TranslationDict = {
   'common.unsavedChanges': '未保存の変更があります。',
   'common.bytes': '{count} バイト',
   'common.itemsCount': '{count} 件',
+  'common.fetching': 'データを取得中...',
+  'common.instantCache': 'キャッシュから即座に読み込みました',
 
   // auth.*
   'auth.title': 'Polygon API 認証情報',
@@ -135,6 +137,14 @@ export const ja: TranslationDict = {
   'problems.noProblems': '条件に一致する問題が見つかりませんでした。',
   'problems.openById': 'ID で開く',
   'problems.openByIdPlaceholder': '問題 ID（例: 123456）',
+  'problems.fetchingList': 'Polygon から問題一覧を取得中...',
+  'problems.fetchingProblem': '問題 #{id} のデータを取得中（{loaded}/{total}）...',
+  'problems.prefetchAll': 'すべて事前取得',
+  'problems.prefetchingAll': '事前取得中 {done}/{total}...',
+  'problems.prefetchStop': '停止',
+  'problems.cachedReady': 'キャッシュ済み',
+  'problems.refreshProblem': '全データを再読み込み',
+  'problems.prefetchDone': '{count} 件の問題をキャッシュに事前取得しました',
 
   // info.*
   'info.title': '基本情報・メタデータ',
@@ -455,4 +465,24 @@ export const ja: TranslationDict = {
   'desktop.exit': '終了',
   'desktop.appMode': 'デスクトップアプリ',
   'desktop.launching': 'PYP デスクトップアプリを起動中...',
+
+  // updater.*
+  'updater.title': 'ソフトウェアアップデート',
+  'updater.currentVersion': '現在のバージョン',
+  'updater.latestVersion': '最新バージョン',
+  'updater.checkForUpdates': 'アップデートを確認',
+  'updater.checking': 'アップデートを確認中...',
+  'updater.upToDate': '最新バージョン（v{version}）をご利用中です。',
+  'updater.available': '新しいバージョン v{version} が利用可能です！',
+  'updater.badgeAvailable': '更新 v{version}',
+  'updater.downloadNow': 'アップデートをダウンロード',
+  'updater.downloading': 'アップデートをダウンロード中（{percent}%）...',
+  'updater.downloaded': 'アップデート v{version} のインストール準備が整いました。',
+  'updater.installAndRestart': 'インストールして再起動',
+  'updater.installing': 'インストーラーを起動中...',
+  'updater.releaseNotes': '新機能・変更点',
+  'updater.viewOnGithub': 'GitHub で見る',
+  'updater.portableMode': 'ポータブル版（.exe を自動置換）',
+  'updater.installerMode': 'インストール版（NSIS インストーラー）',
+  'updater.checkFailed': 'アップデートの確認に失敗しました: {error}',
 };

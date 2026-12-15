@@ -6,9 +6,54 @@ export type MenuAction =
   | 'pull-polygon'
   | 'set-language'
   | 'toggle-theme'
-  | 'open-settings';
+  | 'open-settings'
+  | 'check-updates';
 
 export type SupportedUiLang = 'vi' | 'en' | 'zh' | 'ja' | 'ru';
+
+export type NativeThemeMode = 'dark' | 'light' | 'system';
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateProgress {
+  percent: number;
+  transferred: number;
+  total: number;
+  bytesPerSecond: number;
+}
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  isPortable?: boolean;
+  isPackaged?: boolean;
+  downloadedPath?: string;
+  progress?: AppUpdateProgress;
+  error?: string;
+  checkedAt?: string;
+}
+
+export interface InstallUpdateResult {
+  ok: boolean;
+  message?: string;
+  error?: string;
+}
 
 export interface DesktopHealthResponse {
   ok: true;
@@ -121,6 +166,47 @@ export interface DownloadPolygonResponse {
   savedPath?: string;
   canceled?: boolean;
   error?: string;
+}
+
+export interface PrefetchProblemPayload {
+  problemId: number;
+  profile?: string;
+  concurrency?: number;
+  testset?: string;
+}
+
+export interface PrefetchProgressEvent {
+  problemId: number;
+  loadedCount: number;
+  totalCount: number;
+}
+
+export interface SampleTestEntry {
+  index: number;
+  input: string;
+  output: string;
+}
+
+export interface PrefetchProblemBundle {
+  problemId: number;
+  loadedAt: number;
+  info?: unknown;
+  statements?: Record<string, unknown>;
+  statementResources?: unknown[];
+  generalDescription?: string;
+  generalTutorial?: string;
+  tags?: string[];
+  files?: unknown;
+  checker?: string;
+  validator?: string;
+  validatorTests?: unknown[];
+  interactor?: string;
+  solutions?: unknown[];
+  script?: string;
+  tests?: unknown[];
+  sampleTests?: SampleTestEntry[];
+  testGroups?: unknown[];
+  packages?: unknown[];
 }
 
 export interface GetWorkspaceResponse {
@@ -240,6 +326,8 @@ export interface PypDesktopApi {
   callPolygon(method: string, options?: CallPolygonOptions): Promise<CallPolygonResponse>;
   uploadPolygon(method: string, payload: UploadPolygonPayload): Promise<UploadPolygonResponse>;
   downloadPolygon(method: string, payload: DownloadPolygonPayload): Promise<DownloadPolygonResponse>;
+  prefetchProblem(payload: PrefetchProblemPayload): Promise<PrefetchProblemBundle>;
+  onPrefetchProgress(callback: (ev: PrefetchProgressEvent) => void): () => void;
 
   // Local Problem Workspace
   getWorkspace(dir?: string): Promise<GetWorkspaceResponse>;
@@ -255,7 +343,15 @@ export interface PypDesktopApi {
   saveFile(options: SaveFileOptions): Promise<SaveFileResult>;
   openPath(targetPath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+  setNativeTheme(theme: NativeThemeMode): Promise<void>;
   onMenuAction(callback: (action: MenuAction, payload?: unknown) => void): () => void;
+
+  // In-App Updater
+  getUpdateState(): Promise<AppUpdateState>;
+  checkForUpdates(): Promise<AppUpdateState>;
+  downloadUpdate(): Promise<AppUpdateState>;
+  installUpdate(): Promise<InstallUpdateResult>;
+  onUpdateState(callback: (state: AppUpdateState) => void): () => void;
 }
 
 /**
@@ -355,6 +451,17 @@ export interface DesktopDialogApi {
 export interface DesktopShellApi {
   openPath(targetPath: string): Promise<string>;
   openExternal(url: string): Promise<void>;
+}
+
+export interface DesktopNativeThemeApi {
+  setTheme(theme: NativeThemeMode): void | Promise<void>;
+}
+
+export interface DesktopUpdaterApi {
+  getState(): AppUpdateState;
+  checkForUpdates(options?: { silent?: boolean }): Promise<AppUpdateState>;
+  downloadUpdate(): Promise<AppUpdateState>;
+  installUpdate(): Promise<InstallUpdateResult>;
 }
 
 export interface DesktopFsApi {

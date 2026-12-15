@@ -4,6 +4,7 @@ export interface DesktopCliArgs {
   workspaceDir?: string;
   devUrl?: string;
   smokeTest: boolean;
+  captureScreenshotsDir?: string;
 }
 
 /**
@@ -18,6 +19,9 @@ export function parseCliArgs(
   let workspaceDir: string | undefined;
   let devUrl: string | undefined = env.PYP_DEV_URL?.trim() || undefined;
   let smokeTest = env.PYP_SMOKE_TEST === '1' || env.PYP_SMOKE_TEST === 'true';
+  let captureScreenshotsDir: string | undefined = env.PYP_CAPTURE_SCREENSHOTS?.trim()
+    ? path.resolve(cwd, env.PYP_CAPTURE_SCREENSHOTS.trim())
+    : undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -44,6 +48,15 @@ export function parseCliArgs(
     } else if (arg.startsWith('--dev-url=')) {
       const value = arg.slice('--dev-url='.length).trim();
       if (value) devUrl = value;
+    } else if (arg === '--capture-screenshots') {
+      const next = argv[i + 1];
+      if (next && !next.startsWith('-')) {
+        captureScreenshotsDir = path.resolve(cwd, next);
+        i++;
+      }
+    } else if (arg.startsWith('--capture-screenshots=')) {
+      const value = arg.slice('--capture-screenshots='.length).trim();
+      if (value) captureScreenshotsDir = path.resolve(cwd, value);
     } else if (arg === '--smoke-test') {
       smokeTest = true;
     }
@@ -57,5 +70,6 @@ export function parseCliArgs(
     workspaceDir,
     devUrl,
     smokeTest,
+    captureScreenshotsDir,
   };
 }

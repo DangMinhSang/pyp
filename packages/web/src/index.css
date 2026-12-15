@@ -3,19 +3,26 @@
 @tailwind utilities;
 
 @layer base {
+  html {
+    font-size: 16px;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+
   * {
-    @apply border-slate-200 dark:border-zinc-800;
+    @apply border-slate-200 dark:border-slate-800;
   }
 
   body {
-    @apply bg-slate-50 text-slate-900 dark:bg-zinc-950 dark:text-zinc-100;
+    @apply bg-slate-100/80 text-slate-900 dark:bg-[#0b1120] dark:text-slate-100 text-sm leading-relaxed;
   }
 }
 
-/* Custom thin scrollbars for IDE feel */
+/* Smooth modern scrollbars */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 9px;
+  height: 9px;
 }
 
 ::-webkit-scrollbar-track {
@@ -23,21 +30,21 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  @apply bg-slate-300 dark:bg-zinc-700 rounded-full;
+  @apply bg-slate-300/90 dark:bg-slate-700/80 rounded-full border-2 border-transparent bg-clip-padding;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  @apply bg-slate-400 dark:bg-zinc-600;
+  @apply bg-slate-400 dark:bg-slate-600;
 }
 
-/* Polygon / Codeforces Statement Preview Styling */
+/* Polygon / Codeforces Statement Paper Preview */
 .polygon-preview {
-  font-size: 14.5px;
-  line-height: 1.65;
+  font-size: 15.5px;
+  line-height: 1.75;
 }
 
 .polygon-preview p {
-  margin-bottom: 0.75rem;
+  margin-bottom: 0.9rem;
 }
 
 .polygon-preview p:last-child {
@@ -46,55 +53,82 @@
 
 .polygon-preview ul {
   list-style-type: disc;
-  padding-left: 1.5rem;
-  margin-bottom: 0.75rem;
+  padding-left: 1.6rem;
+  margin-bottom: 0.9rem;
 }
 
 .polygon-preview ol {
   list-style-type: decimal;
-  padding-left: 1.5rem;
-  margin-bottom: 0.75rem;
+  padding-left: 1.6rem;
+  margin-bottom: 0.9rem;
 }
 
 .polygon-preview li {
-  margin-bottom: 0.25rem;
+  margin-bottom: 0.35rem;
 }
 
 .polygon-preview code.tex-tt {
-  @apply font-mono text-[0.9em] px-1 py-0.5 rounded bg-slate-200/80 dark:bg-zinc-800 text-indigo-700 dark:text-indigo-300;
+  @apply font-mono text-[0.9em] px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-indigo-700 dark:text-indigo-300;
+}
+
+.polygon-preview-paper code.tex-tt {
+  background-color: #eef2ff;
+  color: #3730a3;
 }
 
 .polygon-preview pre.tex-verbatim {
-  @apply font-mono text-xs p-3 rounded-lg bg-slate-100 dark:bg-zinc-900 border border-slate-200 dark:border-zinc-800 overflow-x-auto my-2;
+  @apply font-mono text-[13.5px] leading-6 p-3.5 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200 dark:border-slate-700 overflow-x-auto my-3;
+}
+
+.polygon-preview-paper pre.tex-verbatim {
+  background-color: #f8fafc;
+  border-color: #e2e8f0;
+  color: #0f172a;
 }
 
 .polygon-preview .tex-center {
   text-align: center;
-  margin: 0.75rem 0;
+  margin: 0.9rem 0;
 }
 
 .polygon-preview .tex-epigraph {
-  @apply ml-auto max-w-md text-right italic text-slate-600 dark:text-zinc-400 border-r-2 border-indigo-400 pr-3 my-3;
+  @apply ml-auto max-w-md text-right italic text-slate-600 dark:text-slate-300 border-r-2 border-indigo-400 pr-3.5 my-4;
+}
+
+.polygon-preview-paper .tex-epigraph {
+  color: #475569;
 }
 
 .polygon-preview .tex-epigraph-author {
-  @apply not-italic font-medium text-slate-700 dark:text-zinc-300 mt-1;
+  @apply not-italic font-semibold text-slate-700 dark:text-slate-200 mt-1;
+}
+
+.polygon-preview-paper .tex-epigraph-author {
+  color: #1e293b;
 }
 
 .polygon-preview .tex-img-placeholder {
-  @apply inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-dashed border-indigo-400/60 bg-indigo-50/70 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 text-xs font-mono my-1;
+  @apply inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-dashed border-indigo-400/70 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 text-xs font-mono my-1.5;
 }
 
 .polygon-preview .tex-math-display {
-  @apply my-3 overflow-x-auto text-center;
+  @apply my-3.5 overflow-x-auto text-center;
 }
 
 .polygon-preview .tex-math-error {
-  @apply font-mono text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-1 py-0.5 rounded;
+  @apply font-mono text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 px-1.5 py-0.5 rounded;
+}
+
+.polygon-preview .katex {
+  font-size: 1.06em;
+}
+
+.polygon-preview-paper .katex {
+  color: #0f172a;
 }
 
 .polygon-preview .katex-display {
-  margin: 0.65rem 0;
+  margin: 0.75rem 0;
   overflow-x: auto;
   overflow-y: hidden;
 }

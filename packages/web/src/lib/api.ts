@@ -1,4 +1,5 @@
 import type {
+  AppUpdateState,
   HealthResponse,
   PolygonApiMethodSpec,
   PolygonCallResponse,
@@ -104,6 +105,20 @@ export interface PypDesktopApi {
   }): Promise<{ savedPath: string | null; canceled: boolean }>;
   openPath(targetPath: string): Promise<void>;
   openExternal(url: string): Promise<void>;
+  setNativeTheme?(theme: 'dark' | 'light' | 'system'): Promise<void>;
+  getUpdateState?(): Promise<AppUpdateState>;
+  checkForUpdates?(): Promise<AppUpdateState>;
+  downloadUpdate?(): Promise<AppUpdateState>;
+  installUpdate?(): Promise<{ ok: boolean; error?: string }>;
+  onUpdateState?(callback: (state: AppUpdateState) => void): () => void;
+  prefetchProblem?(payload: {
+    problemId: number;
+    profile?: string;
+    concurrency?: number;
+  }): Promise<Record<string, unknown>>;
+  onPrefetchProgress?(
+    callback: (ev: { problemId: number; loadedCount: number; totalCount: number }) => void
+  ): () => void;
   onMenuAction(callback: (action: string, payload?: unknown) => void): () => void;
 }
 
@@ -544,6 +559,91 @@ export const api = {
       return;
     }
     window.open(url, '_blank', 'noopener,noreferrer');
+  },
+
+  async setNativeTheme(theme: 'dark' | 'light' | 'system'): Promise<void> {
+    const desktop = getDesktopBridge();
+    if (desktop?.setNativeTheme) {
+      await desktop.setNativeTheme(theme);
+    }
+  },
+
+  // In-App Auto-Updater (Desktop IPC with graceful web fallback)
+  async getUpdateState(): Promise<AppUpdateState> {
+    const desktop = getDesktopBridge();
+    if (desktop?.getUpdateState) {
+      return desktop.getUpdateState();
+    }
+    return { status: 'idle', currentVersion: '1.1.0' };
+  },
+
+  async checkForUpdates(): Promise<AppUpdateState> {
+    const desktop = getDesktopBridge();
+    if (desktop?.checkForUpdates) {
+      return desktop.checkForUpdates();
+    }
+    return {
+      status: 'up-to-date',
+      currentVersion: '1.1.0',
+      latestVersion: '1.1.0',
+      releaseUrl: 'https://github.com/DangMinhSang/pyp/releases/latest',
+      checkedAt: Date.now(),
+    };
+  },
+
+  async downloadUpdate(): Promise<AppUpdateState> {
+    const desktop = getDesktopBridge();
+    if (desktop?.downloadUpdate) {
+      return desktop.downloadUpdate();
+    }
+    return {
+      status: 'error',
+      currentVersion: '1.1.0',
+      error: 'In-app update download requires the Desktop App.',
+    };
+  },
+
+  async installUpdate(): Promise<{ ok: boolean; error?: string }> {
+    const desktop = getDesktopBridge();
+    if (desktop?.installUpdate) {
+      return desktop.installUpdate();
+    }
+    return { ok: false, error: 'In-app install requires the Desktop App.' };
+  },
+
+  onUpdateState(callback: (state: AppUpdateState) => void): () => void {
+    const desktop = getDesktopBridge();
+    if (desktop?.onUpdateState) {
+      return desktop.onUpdateState(callback);
+    }
+    return () => {};
+  },
+
+  // Native Single-IPC Batch Problem Prefetcher (Desktop IPC primary)
+  hasNativePrefetch(): boolean {
+    return Boolean(getDesktopBridge()?.prefetchProblem);
+  },
+
+  async prefetchProblemBundle(payload: {
+    problemId: number;
+    profile?: string;
+    concurrency?: number;
+  }): Promise<Record<string, unknown> | null> {
+    const desktop = getDesktopBridge();
+    if (desktop?.prefetchProblem) {
+      return desktop.prefetchProblem(payload);
+    }
+    return null;
+  },
+
+  onPrefetchProgress(
+    callback: (ev: { problemId: number; loadedCount: number; totalCount: number }) => void
+  ): () => void {
+    const desktop = getDesktopBridge();
+    if (desktop?.onPrefetchProgress) {
+      return desktop.onPrefetchProgress(callback);
+    }
+    return () => {};
   },
 
   async saveDownloadedData(options: {

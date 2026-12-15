@@ -1,10 +1,14 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import type { IpcRendererEvent } from 'electron';
 import type {
+  AppUpdateState,
   CallPolygonOptions,
   DownloadPolygonPayload,
   MenuAction,
+  NativeThemeMode,
   PickFileOptions,
+  PrefetchProblemPayload,
+  PrefetchProgressEvent,
   PullWorkspacePayload,
   PushWorkspacePayload,
   PypDesktopApi,
@@ -31,6 +35,8 @@ const CHANNELS = {
   CALL_POLYGON: 'pyp:call-polygon',
   UPLOAD_POLYGON: 'pyp:upload-polygon',
   DOWNLOAD_POLYGON: 'pyp:download-polygon',
+  PREFETCH_PROBLEM: 'pyp:polygon:prefetch-problem',
+  PREFETCH_PROGRESS: 'pyp:polygon:prefetch-progress',
   GET_WORKSPACE: 'pyp:get-workspace',
   INIT_WORKSPACE: 'pyp:init-workspace',
   SAVE_WORKSPACE: 'pyp:save-workspace',
@@ -42,6 +48,12 @@ const CHANNELS = {
   SAVE_FILE: 'pyp:save-file',
   OPEN_PATH: 'pyp:open-path',
   OPEN_EXTERNAL: 'pyp:open-external',
+  SET_NATIVE_THEME: 'pyp:window:set-theme',
+  UPDATER_GET_STATE: 'pyp:updater:get-state',
+  UPDATER_CHECK: 'pyp:updater:check',
+  UPDATER_DOWNLOAD: 'pyp:updater:download',
+  UPDATER_INSTALL: 'pyp:updater:install',
+  UPDATER_STATE: 'pyp:updater:state',
   MENU_ACTION: 'pyp:menu-action',
 } as const;
 
@@ -67,6 +79,17 @@ const api: PypDesktopApi = {
     ipcRenderer.invoke(CHANNELS.UPLOAD_POLYGON, method, payload),
   downloadPolygon: (method: string, payload: DownloadPolygonPayload) =>
     ipcRenderer.invoke(CHANNELS.DOWNLOAD_POLYGON, method, payload),
+  prefetchProblem: (payload: PrefetchProblemPayload) =>
+    ipcRenderer.invoke(CHANNELS.PREFETCH_PROBLEM, payload),
+  onPrefetchProgress: (callback: (ev: PrefetchProgressEvent) => void) => {
+    const listener = (_event: IpcRendererEvent, ev: PrefetchProgressEvent) => {
+      callback(ev);
+    };
+    ipcRenderer.on(CHANNELS.PREFETCH_PROGRESS, listener);
+    return () => {
+      ipcRenderer.removeListener(CHANNELS.PREFETCH_PROGRESS, listener);
+    };
+  },
 
   // Local Problem Workspace
   getWorkspace: (dir?: string) => ipcRenderer.invoke(CHANNELS.GET_WORKSPACE, dir),
@@ -83,6 +106,7 @@ const api: PypDesktopApi = {
   saveFile: (options: SaveFileOptions) => ipcRenderer.invoke(CHANNELS.SAVE_FILE, options),
   openPath: (targetPath: string) => ipcRenderer.invoke(CHANNELS.OPEN_PATH, targetPath),
   openExternal: (url: string) => ipcRenderer.invoke(CHANNELS.OPEN_EXTERNAL, url),
+  setNativeTheme: (theme: NativeThemeMode) => ipcRenderer.invoke(CHANNELS.SET_NATIVE_THEME, theme),
 
   onMenuAction: (callback: (action: MenuAction, payload?: unknown) => void) => {
     const listener = (_event: IpcRendererEvent, action: MenuAction, payload?: unknown) => {
@@ -91,6 +115,21 @@ const api: PypDesktopApi = {
     ipcRenderer.on(CHANNELS.MENU_ACTION, listener);
     return () => {
       ipcRenderer.removeListener(CHANNELS.MENU_ACTION, listener);
+    };
+  },
+
+  // In-App Updater
+  getUpdateState: () => ipcRenderer.invoke(CHANNELS.UPDATER_GET_STATE),
+  checkForUpdates: () => ipcRenderer.invoke(CHANNELS.UPDATER_CHECK),
+  downloadUpdate: () => ipcRenderer.invoke(CHANNELS.UPDATER_DOWNLOAD),
+  installUpdate: () => ipcRenderer.invoke(CHANNELS.UPDATER_INSTALL),
+  onUpdateState: (callback: (state: AppUpdateState) => void) => {
+    const listener = (_event: IpcRendererEvent, state: AppUpdateState) => {
+      callback(state);
+    };
+    ipcRenderer.on(CHANNELS.UPDATER_STATE, listener);
+    return () => {
+      ipcRenderer.removeListener(CHANNELS.UPDATER_STATE, listener);
     };
   },
 };

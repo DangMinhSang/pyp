@@ -17,6 +17,7 @@ export const IPC_CHANNELS = {
   CALL_POLYGON: 'pyp:call-polygon',
   UPLOAD_POLYGON: 'pyp:upload-polygon',
   DOWNLOAD_POLYGON: 'pyp:download-polygon',
+  PREFETCH_PROBLEM: 'pyp:polygon:prefetch-problem',
 
   // Local Problem Workspace
   GET_WORKSPACE: 'pyp:get-workspace',
@@ -32,9 +33,18 @@ export const IPC_CHANNELS = {
   SAVE_FILE: 'pyp:save-file',
   OPEN_PATH: 'pyp:open-path',
   OPEN_EXTERNAL: 'pyp:open-external',
+  SET_NATIVE_THEME: 'pyp:window:set-theme',
+
+  // In-App Updater
+  UPDATER_GET_STATE: 'pyp:updater:get-state',
+  UPDATER_CHECK: 'pyp:updater:check',
+  UPDATER_DOWNLOAD: 'pyp:updater:download',
+  UPDATER_INSTALL: 'pyp:updater:install',
 } as const;
 
 export const MENU_ACTION_CHANNEL = 'pyp:menu-action' as const;
+export const UPDATER_STATE_CHANNEL = 'pyp:updater:state' as const;
+export const PREFETCH_PROGRESS_CHANNEL = 'pyp:polygon:prefetch-progress' as const;
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
 
@@ -73,6 +83,13 @@ export function sanitizeResourceFilename(rawName: string): string {
     throw new Error(`Resource filename must not contain path separators or traversal: ${rawName}`);
   }
   return base;
+}
+
+export function validateNativeThemeMode(raw: unknown): 'dark' | 'light' | 'system' {
+  if (raw === 'dark' || raw === 'light' || raw === 'system') {
+    return raw;
+  }
+  throw new Error(`Invalid native theme mode "${String(raw)}". Expected 'dark', 'light', or 'system'.`);
 }
 
 /**

@@ -194,8 +194,11 @@ export interface WorkspaceTestEntry {
   testset?: string;
   manual?: boolean;
   input?: string;
+  answer?: string;
   description?: string;
   useInStatements?: boolean;
+  inputForStatement?: string;
+  outputForStatement?: string;
   inputForStatements?: string;
   outputForStatements?: string;
   verifyInputOutputForStatements?: boolean;
@@ -263,6 +266,42 @@ export interface PolygonCallResponse<T = unknown> {
   contentType?: string;
   comment?: string;
   error?: string;
+}
+
+export type AppUpdateStatus =
+  | 'idle'
+  | 'checking'
+  | 'available'
+  | 'up-to-date'
+  | 'downloading'
+  | 'downloaded'
+  | 'installing'
+  | 'error';
+
+export interface AppUpdateProgress {
+  percent: number;
+  transferred: number;
+  total: number;
+  bytesPerSecond: number;
+}
+
+export interface AppUpdateState {
+  status: AppUpdateStatus;
+  currentVersion: string;
+  latestVersion?: string;
+  releaseName?: string;
+  releaseNotes?: string;
+  publishedAt?: string;
+  releaseUrl?: string;
+  downloadUrl?: string;
+  assetName?: string;
+  assetSize?: number;
+  isPortable?: boolean;
+  isPackaged?: boolean;
+  downloadedPath?: string;
+  progress?: AppUpdateProgress;
+  error?: string;
+  checkedAt?: number;
 }
 
 export type ActiveTab =

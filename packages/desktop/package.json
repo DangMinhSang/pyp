@@ -1,6 +1,6 @@
 {
   "name": "@pyp/desktop",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Native Electron Desktop App for PYP — Push Your Problem (Codeforces Polygon IDE)",
   "author": "DangMinhSang",
   "license": "MIT",

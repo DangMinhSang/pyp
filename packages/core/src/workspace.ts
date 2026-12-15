@@ -95,6 +95,7 @@ export interface WorkspaceTestEntry {
   testset?: string;
   manual: boolean;
   input?: string;
+  answer?: string;
   scriptLine?: string;
   description?: string;
   useInStatements?: boolean;
@@ -452,6 +453,7 @@ export async function initProblemWorkspace(
         testset: options.testset?.trim() || 'tests',
         manual: true,
         input: '2 3\n',
+        answer: '5\n',
         useInStatements: true,
         description: 'Sample test 1',
       },
@@ -484,7 +486,14 @@ interface ManifestData {
     aux?: Array<Omit<WorkspaceFileEntry, 'content'>>;
   };
   solutions?: Array<Omit<WorkspaceSolutionEntry, 'content'>>;
-  tests?: Array<Omit<WorkspaceTestEntry, 'input'> & { inputFile?: string; input?: string }>;
+  tests?: Array<
+    Omit<WorkspaceTestEntry, 'input' | 'answer'> & {
+      inputFile?: string;
+      input?: string;
+      answerFile?: string;
+      answer?: string;
+    }
+  >;
   testGroups?: WorkspaceTestGroupEntry[];
   validatorTests?: WorkspaceValidatorTestEntry[];
   checkerTests?: WorkspaceCheckerTestEntry[];
@@ -626,7 +635,10 @@ export async function saveProblemWorkspace(
   // 6. Tests
   const manifestTests: NonNullable<ManifestData['tests']> = [];
   for (const test of project.tests ?? []) {
-    const testEntry: Omit<WorkspaceTestEntry, 'input'> & { inputFile?: string } = {
+    const testEntry: Omit<WorkspaceTestEntry, 'input' | 'answer'> & {
+      inputFile?: string;
+      answerFile?: string;
+    } = {
       index: test.index,
       testset: test.testset,
       manual: test.manual,
@@ -640,10 +652,15 @@ export async function saveProblemWorkspace(
       group: test.group,
       points: test.points,
     };
-    if (test.manual && test.input !== undefined) {
+    if (test.input !== undefined && (test.manual || test.useInStatements)) {
       const fileName = `${padTestIndex(test.index)}.in`;
       writeTextFile(path.join(rootDir, 'tests', fileName), test.input);
       testEntry.inputFile = `tests/${fileName}`;
+    }
+    if (test.answer !== undefined) {
+      const ansFileName = `${padTestIndex(test.index)}.ans`;
+      writeTextFile(path.join(rootDir, 'tests', ansFileName), test.answer);
+      testEntry.answerFile = `tests/${ansFileName}`;
     }
     manifestTests.push(testEntry);
   }
@@ -881,16 +898,24 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
   const tests: WorkspaceTestEntry[] = [];
   for (const rawTest of parsed.tests ?? []) {
     let input = rawTest.input;
-    if (rawTest.manual && input === undefined) {
+    if (input === undefined && (rawTest.manual || rawTest.inputFile || rawTest.useInStatements)) {
       const candidatePath = rawTest.inputFile
         ? path.join(rootDir, rawTest.inputFile)
         : path.join(rootDir, 'tests', `${padTestIndex(rawTest.index)}.in`);
       input = readTextIfExists(candidatePath);
     }
-    const { inputFile: _ignored, ...rest } = rawTest;
+    let answer = rawTest.answer;
+    if (answer === undefined) {
+      const answerPath = rawTest.answerFile
+        ? path.join(rootDir, rawTest.answerFile)
+        : path.join(rootDir, 'tests', `${padTestIndex(rawTest.index)}.ans`);
+      answer = readTextIfExists(answerPath);
+    }
+    const { inputFile: _ignoredInput, answerFile: _ignoredAnswer, ...rest } = rawTest;
     tests.push({
       ...rest,
       input,
+      answer,
     });
   }
 
@@ -1101,11 +1126,31 @@ export async function pullProblemFromPolygon(
       if (t.manual && input === undefined && t.inputBase64) {
         input = Buffer.from(t.inputBase64, 'base64').toString('utf8');
       }
+      let answer: string | undefined;
+      if (t.useInStatements) {
+        const [fetchedInput, fetchedAnswer] = await Promise.all([
+          !input
+            ? optionalCall(
+                () => client.problemTestInput({ problemId, testset, testIndex: t.index, pin }),
+                undefined,
+              )
+            : Promise.resolve(undefined),
+          optionalCall(
+            () => client.problemTestAnswer({ problemId, testset, testIndex: t.index, pin }),
+            undefined,
+          ),
+        ]);
+        if (!input && fetchedInput !== undefined) {
+          input = fetchedInput;
+        }
+        answer = fetchedAnswer;
+      }
       tests.push({
         index: t.index,
         testset,
         manual: t.manual,
         input,
+        answer,
         scriptLine: t.scriptLine,
         description: t.description,
         useInStatements: t.useInStatements,

@@ -103,4 +103,76 @@ describe('api dual-mode client (Desktop IPC primary + HTTP fallback)', () => {
     const decoded = Buffer.from(b64, 'base64').toString('utf8');
     expect(decoded).toBe(sample);
   });
+
+  it('routes in-app updater IPC calls when running in Desktop mode and falls back cleanly in web mode', async () => {
+    const unsub = vi.fn();
+    const mockDesktop: Partial<PypDesktopApi> = {
+      isDesktop: true,
+      platform: 'win32',
+      getUpdateState: vi.fn().mockResolvedValue({
+        status: 'available',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+        isPortable: true,
+      }),
+      checkForUpdates: vi.fn().mockResolvedValue({
+        status: 'available',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      }),
+      downloadUpdate: vi.fn().mockResolvedValue({
+        status: 'downloaded',
+        currentVersion: '1.0.0',
+        latestVersion: '1.1.0',
+      }),
+      installUpdate: vi.fn().mockResolvedValue({ ok: true }),
+      onUpdateState: vi.fn().mockReturnValue(unsub),
+    };
+    (globalThis as { window?: unknown }).window = { pypDesktop: mockDesktop };
+
+    const st = await api.getUpdateState();
+    expect(st.status).toBe('available');
+    expect(st.latestVersion).toBe('1.1.0');
+    expect((await api.checkForUpdates()).latestVersion).toBe('1.1.0');
+    expect((await api.downloadUpdate()).status).toBe('downloaded');
+    expect((await api.installUpdate()).ok).toBe(true);
+    const off = api.onUpdateState(() => {});
+    off();
+    expect(unsub).toHaveBeenCalledTimes(1);
+
+    // Web fallback
+    (globalThis as { window?: unknown }).window = {};
+    const webState = await api.getUpdateState();
+    expect(webState.status).toBe('idle');
+    expect((await api.installUpdate()).ok).toBe(false);
+  });
+
+  it('routes single-IPC prefetchProblemBundle and onPrefetchProgress when in Desktop mode', async () => {
+    const unsub = vi.fn();
+    const mockDesktop: Partial<PypDesktopApi> = {
+      isDesktop: true,
+      platform: 'win32',
+      prefetchProblem: vi.fn().mockResolvedValue({
+        problemId: 101,
+        loadedAt: 123456,
+        info: { inputFile: 'stdin', outputFile: 'stdout', timeLimit: 1000, memoryLimit: 256, interactive: false },
+        sampleTests: [{ index: 1, input: '2 3\n', output: '5\n' }],
+      }),
+      onPrefetchProgress: vi.fn().mockReturnValue(unsub),
+    };
+    (globalThis as { window?: unknown }).window = { pypDesktop: mockDesktop };
+
+    expect(api.hasNativePrefetch()).toBe(true);
+    const bundle = await api.prefetchProblemBundle({ problemId: 101, concurrency: 8 });
+    expect(bundle?.problemId).toBe(101);
+    expect(mockDesktop.prefetchProblem).toHaveBeenCalledWith({ problemId: 101, concurrency: 8 });
+
+    const off = api.onPrefetchProgress(() => {});
+    off();
+    expect(unsub).toHaveBeenCalledTimes(1);
+
+    (globalThis as { window?: unknown }).window = {};
+    expect(api.hasNativePrefetch()).toBe(false);
+    expect(await api.prefetchProblemBundle({ problemId: 101 })).toBeNull();
+  });
 });

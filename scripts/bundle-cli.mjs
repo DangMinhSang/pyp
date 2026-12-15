@@ -1,13 +1,12 @@
 #!/usr/bin/env node
 /**
- * Bundles @pyp/cli (inlining @pyp/core, @pyp/i18n, and @pyp/server) into a single
- * standalone ESM executable `bin/pyp.mjs` suitable for publishing as `pyp-polygon` on npm.
+ * Bundles @pyp/cli directly from TypeScript source (`packages/cli/src/bin.ts`),
+ * inlining @pyp/core, @pyp/i18n, and @pyp/server via an esbuild workspace resolver
+ * plugin into a single standalone ESM executable `bin/pyp.mjs`.
  *
- * Public runtime dependencies (chalk, commander, cors, express, js-yaml, multer) remain
- * external and are declared in root package.json `dependencies`.
- * Desktop/Electron imports remain external so global CLI installs stay lightweight.
+ * Works cleanly under `npm install -g github:...` (where `npm_config_global=true`
+ * forbids `npm -w` workspace subcommands) without requiring prebuilt `dist/` folders.
  */
-import { execSync } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,19 +14,29 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-function run(cmd) {
-  execSync(cmd, { cwd: rootDir, stdio: 'inherit' });
-}
+const WORKSPACE_ENTRIES = new Map([
+  ['@pyp/core', path.join(rootDir, 'packages', 'core', 'src', 'index.ts')],
+  ['@pyp/i18n', path.join(rootDir, 'packages', 'i18n', 'src', 'index.ts')],
+  ['@pyp/server', path.join(rootDir, 'packages', 'server', 'src', 'index.ts')],
+]);
+
+const workspaceSourcePlugin = {
+  name: 'pyp-workspace-source',
+  setup(build) {
+    build.onResolve({ filter: /^@pyp\/(core|i18n|server)$/ }, (args) => {
+      const target = WORKSPACE_ENTRIES.get(args.path);
+      if (target && fs.existsSync(target)) {
+        return { path: target };
+      }
+      return undefined;
+    });
+  },
+};
 
 async function main() {
-  // Ensure workspace packages needed by the CLI are freshly compiled.
-  for (const pkg of ['@pyp/core', '@pyp/i18n', '@pyp/server', '@pyp/cli']) {
-    run(`npm run build -w ${pkg}`);
-  }
-
-  const entryPoint = path.join(rootDir, 'packages', 'cli', 'dist', 'bin.js');
+  const entryPoint = path.join(rootDir, 'packages', 'cli', 'src', 'bin.ts');
   if (!fs.existsSync(entryPoint)) {
-    throw new Error(`CLI entry point not found at ${entryPoint}`);
+    throw new Error(`CLI TypeScript entry point not found at ${entryPoint}`);
   }
 
   const outDir = path.join(rootDir, 'bin');
@@ -44,6 +53,7 @@ async function main() {
     target: 'node18',
     sourcemap: false,
     minify: false,
+    plugins: [workspaceSourcePlugin],
     external: [
       'chalk',
       'commander',
@@ -69,7 +79,9 @@ async function main() {
   }
 
   const stat = fs.statSync(outFile);
-  console.log(`Bundled standalone CLI -> ${path.relative(rootDir, outFile)} (${(stat.size / 1024).toFixed(1)} KB)`);
+  console.log(
+    `Bundled standalone CLI -> ${path.relative(rootDir, outFile)} (${(stat.size / 1024).toFixed(1)} KB)`,
+  );
 }
 
 main().catch((err) => {

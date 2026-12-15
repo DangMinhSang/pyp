@@ -7,7 +7,7 @@ import { registerStatementsAndJudgeCommands } from './commands/statements-judge.
 import { registerFilesAndSolutionsCommands } from './commands/files-solutions.js';
 import { registerTestsPackagesAndApiCommands } from './commands/tests-packages.js';
 
-export const CLI_VERSION = '1.0.0';
+export const CLI_VERSION = '1.1.0';
 
 export { CliContext, type CliRuntimeOptions, type GlobalCliOptions } from './context.js';
 export * from './utils.js';

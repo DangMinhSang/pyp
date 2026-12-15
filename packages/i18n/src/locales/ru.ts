@@ -76,6 +76,8 @@ export const ru: TranslationDict = {
   'common.unsavedChanges': 'Есть несохранённые изменения.',
   'common.bytes': '{count} байт',
   'common.itemsCount': '{count} элементов',
+  'common.fetching': 'Загрузка данных...',
+  'common.instantCache': 'Загружено мгновенно из кэша',
 
   // auth.*
   'auth.title': 'Ключи доступа Polygon API',
@@ -135,6 +137,14 @@ export const ru: TranslationDict = {
   'problems.noProblems': 'Подходящих задач не найдено.',
   'problems.openById': 'Открыть по ID',
   'problems.openByIdPlaceholder': 'ID задачи (напр. 123456)',
+  'problems.fetchingList': 'Загрузка списка задач из Polygon...',
+  'problems.fetchingProblem': 'Загрузка данных задачи №{id} ({loaded}/{total})...',
+  'problems.prefetchAll': 'Предзагрузить все',
+  'problems.prefetchingAll': 'Предзагрузка {done}/{total}...',
+  'problems.prefetchStop': 'Остановить',
+  'problems.cachedReady': 'В кэше',
+  'problems.refreshProblem': 'Обновить все данные',
+  'problems.prefetchDone': 'В кэш предзагружено задач: {count}',
 
   // info.*
   'info.title': 'Общая информация и метаданные',
@@ -455,4 +465,24 @@ export const ru: TranslationDict = {
   'desktop.exit': 'Выход',
   'desktop.appMode': 'Настольное приложение',
   'desktop.launching': 'Запуск настольного приложения PYP...',
+
+  // updater.*
+  'updater.title': 'Обновление приложения',
+  'updater.currentVersion': 'Текущая версия',
+  'updater.latestVersion': 'Последняя версия',
+  'updater.checkForUpdates': 'Проверить обновления',
+  'updater.checking': 'Проверка обновлений...',
+  'updater.upToDate': 'У вас установлена последняя версия (v{version}).',
+  'updater.available': 'Доступна новая версия v{version}!',
+  'updater.badgeAvailable': 'Обновить до v{version}',
+  'updater.downloadNow': 'Скачать обновление',
+  'updater.downloading': 'Загрузка обновления ({percent}%)...',
+  'updater.downloaded': 'Обновление v{version} готово к установке.',
+  'updater.installAndRestart': 'Установить и перезапустить',
+  'updater.installing': 'Запуск установщика...',
+  'updater.releaseNotes': 'Что нового',
+  'updater.viewOnGithub': 'Открыть на GitHub',
+  'updater.portableMode': 'Портативный режим (автозамена .exe)',
+  'updater.installerMode': 'Установленная версия (установщик NSIS)',
+  'updater.checkFailed': 'Не удалось проверить обновления: {error}',
 };

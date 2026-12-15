@@ -1,6 +1,6 @@
 {
   "name": "@pyp/server",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "Local Express HTTP backend & Polygon API proxy for PYP (Push Your Problem)",
   "type": "module",
   "main": "./dist/index.js",

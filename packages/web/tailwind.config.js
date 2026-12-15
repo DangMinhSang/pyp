@@ -4,14 +4,21 @@ export default {
   content: ['./index.html', './src/**/*.{ts,tsx}'],
   theme: {
     extend: {
+      colors: {
+        canvas: {
+          dark: '#0b1120',
+          light: '#f1f5f9',
+        },
+      },
       fontFamily: {
         sans: [
+          '"Segoe UI Variable Text"',
+          '"Segoe UI"',
           'Inter',
           'ui-sans-serif',
           'system-ui',
           '-apple-system',
           'BlinkMacSystemFont',
-          '"Segoe UI"',
           'Roboto',
           '"Noto Sans"',
           '"Noto Sans SC"',
@@ -19,19 +26,20 @@ export default {
           'sans-serif',
         ],
         mono: [
+          '"Cascadia Code"',
           '"JetBrains Mono"',
           '"Fira Code"',
+          'Consolas',
           'ui-monospace',
           'SFMono-Regular',
           'Menlo',
           'Monaco',
-          'Consolas',
           'monospace',
         ],
         serif: [
           '"Noto Serif"',
-          '"Times New Roman"',
           'Georgia',
+          '"Times New Roman"',
           'Cambria',
           'serif',
         ],

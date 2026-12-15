@@ -74,6 +74,8 @@ export const en = {
   'common.unsavedChanges': 'You have unsaved changes.',
   'common.bytes': '{count} bytes',
   'common.itemsCount': '{count} items',
+  'common.fetching': 'Fetching data...',
+  'common.instantCache': 'Loaded from cache',
 
   // auth.*
   'auth.title': 'Polygon API Credentials',
@@ -133,6 +135,14 @@ export const en = {
   'problems.noProblems': 'No problems found matching your criteria.',
   'problems.openById': 'Open by ID',
   'problems.openByIdPlaceholder': 'Problem ID (e.g. 123456)',
+  'problems.fetchingList': 'Fetching problems from Polygon...',
+  'problems.fetchingProblem': 'Fetching problem #{id} ({loaded}/{total})...',
+  'problems.prefetchAll': 'Prefetch All',
+  'problems.prefetchingAll': 'Prefetching {done}/{total}...',
+  'problems.prefetchStop': 'Stop',
+  'problems.cachedReady': 'Cached',
+  'problems.refreshProblem': 'Reload All Data',
+  'problems.prefetchDone': 'Prefetched {count} problems into cache',
 
   // info.*
   'info.title': 'General Info & Metadata',
@@ -453,4 +463,24 @@ export const en = {
   'desktop.exit': 'Exit',
   'desktop.appMode': 'Desktop App',
   'desktop.launching': 'Launching PYP Desktop App...',
+
+  // updater.*
+  'updater.title': 'Software Update',
+  'updater.currentVersion': 'Current version',
+  'updater.latestVersion': 'Latest version',
+  'updater.checkForUpdates': 'Check for Updates',
+  'updater.checking': 'Checking for updates...',
+  'updater.upToDate': 'You are on the latest version (v{version}).',
+  'updater.available': 'New version v{version} is available!',
+  'updater.badgeAvailable': 'Update v{version}',
+  'updater.downloadNow': 'Download Update',
+  'updater.downloading': 'Downloading update ({percent}%)...',
+  'updater.downloaded': 'Update v{version} is ready to install.',
+  'updater.installAndRestart': 'Install & Restart',
+  'updater.installing': 'Launching installer...',
+  'updater.releaseNotes': 'What\'s New',
+  'updater.viewOnGithub': 'View on GitHub',
+  'updater.portableMode': 'Portable Mode (auto-replace .exe)',
+  'updater.installerMode': 'Installed Mode (NSIS installer)',
+  'updater.checkFailed': 'Update check failed: {error}',
 } as const;

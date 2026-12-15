@@ -116,4 +116,44 @@ describe('@pyp/desktop <-> @pyp/core real adapter integration', () => {
     expect(project.statements.chinese?.legend).toContain('整数');
     expect(project.resources.some((r) => r.name === 'sample.png')).toBe(true);
   });
+
+  it('caches PolygonClient handles per profile and invalidates on profile mutation or config mtime change', async () => {
+    const tmp = await makeTempDir('pyp-desktop-client-cache-');
+    const configPath = path.join(tmp, 'config.json');
+    const core = createCoreAdapter(configPath);
+
+    await core.saveProfile({
+      name: 'p1',
+      apiKey: 'KEY_ONE',
+      apiSecret: 'SECRET_ONE',
+      setActive: true,
+    });
+    await core.saveProfile({
+      name: 'p2',
+      apiKey: 'KEY_TWO',
+      apiSecret: 'SECRET_TWO',
+      setActive: false,
+    });
+
+    // Repeated calls for same profile return the exact same cached client handle
+    const c1a = await core.createClient();
+    const c1b = await core.createClient();
+    expect(c1a).toBe(c1b);
+
+    const c2a = await core.createClient({ profile: 'p2' });
+    const c2b = await core.createClient({ profile: 'p2' });
+    expect(c2a).toBe(c2b);
+    expect(c2a).not.toBe(c1a);
+
+    // Profile activation invalidates cached client handles
+    await core.activateProfile('p2');
+    const cAfterActivate = await core.createClient();
+    expect(cAfterActivate).not.toBe(c1a);
+
+    // External config file mtime update also invalidates cached handles
+    const bumpedTime = new Date(Date.now() + 5000);
+    await fs.utimes(configPath, bumpedTime, bumpedTime);
+    const cAfterMtime = await core.createClient();
+    expect(cAfterMtime).not.toBe(cAfterActivate);
+  });
 });
