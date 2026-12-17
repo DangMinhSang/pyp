@@ -40,7 +40,9 @@ describe('workspace publish recovery', () => {
     const manifestPath = path.join(dir, 'problem.json');
     const writeFileSync = fs.writeFileSync;
     const manifestWrite = vi.spyOn(fs, 'writeFileSync').mockImplementation((file, data, options) => {
-      if (file === manifestPath) throw new Error('manifest write failed');
+      if (typeof file === 'string' && path.relative(manifestPath, file) === '') {
+        throw new Error('manifest write failed');
+      }
       writeFileSync(file, data, options);
     });
 
