@@ -10,6 +10,7 @@ import type {
   PrefetchProblemPayload,
   PrefetchProgressEvent,
   PullWorkspacePayload,
+  PublishWorkspacePayload,
   PushWorkspacePayload,
   PypDesktopApi,
   SaveFileOptions,
@@ -43,6 +44,7 @@ const CHANNELS = {
   SAVE_WORKSPACE_RESOURCE: 'pyp:save-workspace-resource',
   PULL_WORKSPACE: 'pyp:pull-workspace',
   PUSH_WORKSPACE: 'pyp:push-workspace',
+  PUBLISH_WORKSPACE: 'pyp:publish-workspace',
   PICK_FOLDER: 'pyp:pick-folder',
   PICK_FILE: 'pyp:pick-file',
   SAVE_FILE: 'pyp:save-file',
@@ -92,13 +94,16 @@ const api: PypDesktopApi = {
   },
 
   // Local Problem Workspace
-  getWorkspace: (dir?: string) => ipcRenderer.invoke(CHANNELS.GET_WORKSPACE, dir),
+  getWorkspace: (dir?: string, view?: 'mcp-history') => view === 'mcp-history'
+    ? ipcRenderer.invoke(CHANNELS.GET_WORKSPACE, dir, view)
+    : ipcRenderer.invoke(CHANNELS.GET_WORKSPACE, dir),
   initWorkspace: (opts?: Record<string, unknown>) => ipcRenderer.invoke(CHANNELS.INIT_WORKSPACE, opts),
   saveWorkspace: (payload: SaveWorkspacePayload) => ipcRenderer.invoke(CHANNELS.SAVE_WORKSPACE, payload),
   saveWorkspaceResource: (payload: SaveWorkspaceResourcePayload) =>
     ipcRenderer.invoke(CHANNELS.SAVE_WORKSPACE_RESOURCE, payload),
   pullWorkspace: (payload: PullWorkspacePayload) => ipcRenderer.invoke(CHANNELS.PULL_WORKSPACE, payload),
   pushWorkspace: (payload: PushWorkspacePayload) => ipcRenderer.invoke(CHANNELS.PUSH_WORKSPACE, payload),
+  publishWorkspace: (payload: PublishWorkspacePayload) => ipcRenderer.invoke(CHANNELS.PUBLISH_WORKSPACE, payload),
 
   // Native OS Desktop Features
   pickFolder: (defaultPath?: string) => ipcRenderer.invoke(CHANNELS.PICK_FOLDER, defaultPath),

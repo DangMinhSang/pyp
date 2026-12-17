@@ -1,83 +1,33 @@
 import React from 'react';
 import { cn } from '../lib/utils';
 
-export function DualRingSpinner({
-  size = 'md',
-  className,
-}: {
-  size?: 'sm' | 'md' | 'lg';
-  className?: string;
-}) {
-  const dims =
-    size === 'sm' ? 'w-4 h-4' : size === 'lg' ? 'w-12 h-12' : 'w-8 h-8';
-  const border = size === 'sm' ? 'border-2' : size === 'lg' ? 'border-[3.5px]' : 'border-[3px]';
-
-  return (
-    <span
-      className={cn('relative inline-flex items-center justify-center shrink-0', dims, className)}
-      aria-hidden="true"
-    >
-      <span
-        className={cn(
-          'absolute inset-0 rounded-full border-slate-200 dark:border-slate-700',
-          border
-        )}
-      />
-      <span
-        className={cn(
-          'absolute inset-0 rounded-full border-transparent border-t-indigo-500 border-r-emerald-500 animate-spin',
-          border
-        )}
-      />
-    </span>
-  );
+export function DualRingSpinner({ size = 'md', className }: { size?: 'sm' | 'md' | 'lg'; className?: string }) {
+  return <span aria-hidden="true" className={cn(
+    'inline-block shrink-0 animate-spin rounded-full border-2 border-neutral-300 border-t-blue-600 dark:border-[#3b414c] dark:border-t-blue-400',
+    size === 'sm' ? 'h-3.5 w-3.5' : size === 'lg' ? 'h-7 w-7' : 'h-5 w-5', className
+  )} />;
 }
 
-export function FetchingCard({
-  title,
-  subtitle,
-  progress,
-  className,
-}: {
+export function FetchingCard({ title, subtitle, progress, className }: {
   title: string;
   subtitle?: string;
   progress?: { loaded: number; total: number };
   className?: string;
 }) {
-  const pct =
-    progress && progress.total > 0
-      ? Math.min(100, Math.round((progress.loaded / progress.total) * 100))
-      : null;
-
+  const percent = progress && progress.total > 0 ? Math.max(0, Math.min(100, Math.round(progress.loaded / progress.total * 100))) : null;
   return (
-    <div
-      className={cn(
-        'rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-10 text-center shadow-sm dark:shadow-none flex flex-col items-center justify-center gap-4',
-        className
-      )}
-    >
+    <div role="status" aria-live="polite" className={cn('panel flex flex-col items-center justify-center gap-3 px-5 py-12 text-center', className)}>
       <DualRingSpinner size="lg" />
-      <div className="space-y-1 max-w-md">
-        <div className="text-base font-semibold text-slate-900 dark:text-white">{title}</div>
-        {subtitle && (
-          <div className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            {subtitle}
-          </div>
-        )}
+      <div className="max-w-md">
+        <div className="text-sm font-medium">{title}</div>
+        {subtitle && <p className="text-muted mt-1 text-sm">{subtitle}</p>}
       </div>
-      {pct !== null && progress && (
-        <div className="w-full max-w-xs space-y-1.5">
-          <div className="h-2 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-            <div
-              className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-500 transition-all duration-200"
-              style={{ width: `${pct}%` }}
-            />
-          </div>
-          <div className="text-xs font-mono text-slate-500 dark:text-slate-400">
-            {progress.loaded} / {progress.total} ({pct}%)
-          </div>
+      {percent !== null && progress && <div className="w-full max-w-xs space-y-2">
+        <div role="progressbar" aria-label={title} aria-valuemin={0} aria-valuemax={100} aria-valuenow={percent} className="progress-track">
+          <div className="progress-fill" style={{ width: `${percent}%` }} />
         </div>
-      )}
+        <div className="text-muted font-mono text-xs tabular-nums">{progress.loaded} / {progress.total} ({percent}%)</div>
+      </div>}
     </div>
   );
 }

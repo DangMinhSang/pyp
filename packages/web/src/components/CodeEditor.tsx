@@ -10,6 +10,9 @@ interface CodeEditorProps {
   minHeight?: string;
   label?: string;
   className?: string;
+  id?: string;
+  textareaRef?: React.Ref<HTMLTextAreaElement>;
+  onFocus?: () => void;
 }
 
 export function CodeEditor({
@@ -20,6 +23,9 @@ export function CodeEditor({
   minHeight = '280px',
   label,
   className,
+  id,
+  textareaRef,
+  onFocus,
 }: CodeEditorProps) {
   const [copied, setCopied] = React.useState(false);
   const gutterRef = useRef<HTMLDivElement>(null);
@@ -58,7 +64,7 @@ export function CodeEditor({
   return (
     <div
       className={cn(
-        'rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 overflow-hidden flex flex-col shadow-inner dark:shadow-none',
+        'rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 overflow-hidden flex flex-col',
         className
       )}
     >
@@ -87,11 +93,16 @@ export function CodeEditor({
         <div
           ref={gutterRef}
           aria-hidden="true"
-          className="min-w-[3.25rem] select-none overflow-hidden py-3 pr-3 pl-2 text-right font-mono text-sm leading-6 text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-900/70 border-r border-slate-200 dark:border-slate-800 whitespace-pre"
+          className="absolute inset-y-0 left-0 w-[3.25rem] select-none overflow-hidden py-3 pr-3 pl-2 text-right font-mono text-sm leading-6 text-slate-400 dark:text-slate-500 bg-slate-50 dark:bg-slate-900/70 border-r border-slate-200 dark:border-slate-800 whitespace-pre"
         >
           {lineNumbers}
         </div>
         <textarea
+          id={id}
+          ref={textareaRef}
+          aria-label={label || 'Code'}
+          onFocus={onFocus}
+          wrap="off"
           value={value}
           onChange={(e) => onChange?.(e.target.value)}
           onKeyDown={handleKeyDown}
@@ -104,7 +115,7 @@ export function CodeEditor({
           spellCheck={false}
           placeholder={placeholder}
           style={{ minHeight }}
-          className="w-full flex-1 py-3 px-3.5 font-mono text-sm leading-6 bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-y"
+          className="ml-[3.25rem] min-w-0 w-full flex-1 overflow-auto py-3 px-3.5 font-mono text-sm leading-6 bg-transparent text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none resize-y"
         />
       </div>
     </div>

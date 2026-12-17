@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { IpcMain } from 'electron';
+import { readMcpAuditHistory } from '@pyp/core';
+import type { IpcMain, IpcMainInvokeEvent } from 'electron';
 import {
   IPC_CHANNELS,
   sanitizeResourceFilename,
@@ -9,6 +10,7 @@ import {
   validateNativeThemeMode,
 } from './channels.js';
 import { prefetchProblemBundle } from './prefetch.js';
+import { resolveLocalPath } from './security.js';
 import type {
   ActivateProfileResponse,
   AppUpdateState,
@@ -37,6 +39,8 @@ import type {
   PrefetchProgressEvent,
   PullWorkspacePayload,
   PullWorkspaceResponse,
+  PublishWorkspacePayload,
+  PublishWorkspaceResponse,
   PushWorkspacePayload,
   PushWorkspaceResponse,
   PypCoreAdapter,
@@ -87,12 +91,13 @@ export interface DesktopIpcHandlers {
   downloadPolygon(method: string, payload?: DownloadPolygonPayload): Promise<DownloadPolygonResponse>;
   prefetchProblem(payload: PrefetchProblemPayload): Promise<PrefetchProblemBundle>;
 
-  getWorkspace(dir?: string): Promise<GetWorkspaceResponse>;
+  getWorkspace(dir?: string, view?: 'mcp-history'): Promise<GetWorkspaceResponse>;
   initWorkspace(opts?: Record<string, unknown>): Promise<InitWorkspaceResponse>;
   saveWorkspace(payload: SaveWorkspacePayload): Promise<SaveWorkspaceResponse>;
   saveWorkspaceResource(payload: SaveWorkspaceResourcePayload): Promise<SaveWorkspaceResourceResponse>;
   pullWorkspace(payload: PullWorkspacePayload): Promise<PullWorkspaceResponse>;
   pushWorkspace(payload: PushWorkspacePayload): Promise<PushWorkspaceResponse>;
+  publishWorkspace(payload: PublishWorkspacePayload): Promise<PublishWorkspaceResponse>;
 
   pickFolder(defaultPath?: string): Promise<string | null>;
   pickFile(options?: PickFileOptions): Promise<PickFileResult | null>;
@@ -105,6 +110,26 @@ export interface DesktopIpcHandlers {
   checkForUpdates(): Promise<AppUpdateState>;
   downloadUpdate(): Promise<AppUpdateState>;
   installUpdate(): Promise<InstallUpdateResult>;
+}
+
+const MAX_PICK_FILE_BYTES = 50 * 1024 * 1024; // 50 MB IPC read safety limit
+
+function isPositiveInteger(value: unknown): boolean {
+  if (typeof value !== 'number' && typeof value !== 'string') return false;
+  if (typeof value === 'string' && value.trim() === '') {
+    return false;
+  }
+  if (value === null || value === undefined || typeof value === 'boolean') {
+    return false;
+  }
+  const n = Number(value);
+  return Number.isSafeInteger(n) && n > 0;
+}
+
+function sanitizeSuggestedFilename(raw: string): string {
+  const base = path.basename(raw.trim().replace(/\\/g, '/'));
+  const cleaned = base.replace(/[<>:"/\\|?*\x00-\x1f\x7f]/g, '_').replace(/[. ]+$/, '');
+  return cleaned || 'download.bin';
 }
 
 function extractErrorDetails(err: unknown): { message: string; comment?: string } {
@@ -158,7 +183,7 @@ function inferDownloadFilename(method: string, payload?: DownloadPolygonPayload)
 } {
   const params = payload?.params ?? {};
   if (payload?.suggestedName && payload.suggestedName.trim()) {
-    const clean = path.basename(payload.suggestedName.trim());
+    const clean = sanitizeSuggestedFilename(payload.suggestedName);
     const ext = path.extname(clean).replace(/^\./, '');
     return {
       fileName: clean,
@@ -184,7 +209,7 @@ function inferDownloadFilename(method: string, payload?: DownloadPolygonPayload)
   }
 
   if (typeof params.name === 'string' && params.name.trim()) {
-    return { fileName: path.basename(params.name.trim()) };
+    return { fileName: sanitizeSuggestedFilename(params.name) };
   }
 
   if (method === 'problem.testInput') {
@@ -215,6 +240,8 @@ const defaultFs: DesktopFsApi = {
   mkdir: (dirPath, options) => fs.mkdir(dirPath, options),
   readFile: (filePath) => fs.readFile(filePath),
   writeFile: (filePath, data) => fs.writeFile(filePath, data),
+  stat: (filePath) => fs.stat(filePath),
+  realpath: (filePath) => fs.realpath(filePath),
 };
 
 /**
@@ -224,17 +251,17 @@ const defaultFs: DesktopFsApi = {
 export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
   const { core, dialog, shell } = deps;
   const fsApi = deps.fs ?? defaultFs;
-  let currentWorkspaceDir = path.resolve(deps.initialWorkspaceDir || process.cwd());
+  let currentWorkspaceDir = resolveLocalPath(deps.initialWorkspaceDir || process.cwd());
+  let workspaceRevision = 0;
 
   const resolveDir = (dir?: string): string => {
-    if (typeof dir === 'string' && dir.trim()) {
-      return path.resolve(dir.trim());
-    }
+    if (dir !== undefined) return resolveLocalPath(dir, currentWorkspaceDir);
     return currentWorkspaceDir;
   };
 
   const setWorkspaceDir = (dir: string): void => {
-    const resolved = path.resolve(dir);
+    const resolved = resolveLocalPath(dir, currentWorkspaceDir);
+    workspaceRevision++;
     currentWorkspaceDir = resolved;
     deps.onWorkspaceDirChanged?.(resolved);
   };
@@ -247,9 +274,10 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
     setWorkspaceDir,
 
     async getHealth(): Promise<DesktopHealthResponse> {
+      const revision = workspaceRevision;
       const state = await core.getProfilesState();
-      if (!deps.initialWorkspaceDir && state.workspaceDir && currentWorkspaceDir === path.resolve(process.cwd())) {
-        currentWorkspaceDir = path.resolve(state.workspaceDir);
+      if (!deps.initialWorkspaceDir && state.workspaceDir && revision === workspaceRevision && workspaceRevision === 0) {
+        setWorkspaceDir(state.workspaceDir);
       }
       return {
         ok: true,
@@ -337,16 +365,15 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
 
     async updateConfig(input: UpdateConfigInput): Promise<UpdateConfigResponse> {
       const nextWorkspaceDir = input?.workspaceDir?.trim()
-        ? path.resolve(input.workspaceDir.trim())
+        ? resolveDir(input.workspaceDir)
         : undefined;
-      if (nextWorkspaceDir) {
-        setWorkspaceDir(nextWorkspaceDir);
-      }
+      const revision = ++workspaceRevision;
 
       const updated = await core.updateConfig({
         defaultLang: input?.defaultLang?.trim() || undefined,
         workspaceDir: nextWorkspaceDir,
       });
+      if (nextWorkspaceDir && revision === workspaceRevision) setWorkspaceDir(nextWorkspaceDir);
 
       if (input?.defaultLang?.trim()) {
         deps.onLanguageChanged?.(updated.defaultLang);
@@ -487,23 +514,29 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
     },
 
     async prefetchProblem(payload: PrefetchProblemPayload): Promise<PrefetchProblemBundle> {
-      if (!payload || !Number.isFinite(Number(payload.problemId)) || Number(payload.problemId) <= 0) {
-        throw new Error('Valid positive problemId is required for prefetchProblem');
+      if (!payload || !isPositiveInteger(payload.problemId)) {
+        throw new Error('Valid positive integer problemId is required for prefetchProblem');
       }
       const client = await core.createClient({ profile: payload.profile });
       return prefetchProblemBundle(client, payload, deps.onPrefetchProgress);
     },
 
-    async getWorkspace(dir?: string): Promise<GetWorkspaceResponse> {
+    async getWorkspace(dir?: string, view?: 'mcp-history'): Promise<GetWorkspaceResponse> {
       const targetDir = resolveDir(dir);
-      if (dir?.trim()) {
-        setWorkspaceDir(targetDir);
+      if (view === 'mcp-history') {
+        if (!(await core.workspaceExists(targetDir))) return { exists: false, dir: targetDir };
+        const realDir = await fs.realpath(targetDir);
+        return { exists: true, dir: targetDir, mcpHistory: await readMcpAuditHistory(realDir) };
       }
+      const revision = dir !== undefined ? ++workspaceRevision : workspaceRevision;
       const exists = await core.workspaceExists(targetDir);
       if (!exists) {
         return { exists: false, dir: targetDir };
       }
       const project = await core.loadWorkspace(targetDir);
+      if (dir !== undefined && revision === workspaceRevision) {
+        setWorkspaceDir(targetDir);
+      }
       return {
         exists: true,
         dir: targetDir,
@@ -514,8 +547,9 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
     async initWorkspace(opts?: Record<string, unknown>): Promise<InitWorkspaceResponse> {
       const rawDir = typeof opts?.dir === 'string' ? opts.dir : undefined;
       const targetDir = resolveDir(rawDir);
-      setWorkspaceDir(targetDir);
+      const revision = ++workspaceRevision;
       const project = await core.initWorkspace(targetDir, opts);
+      if (revision === workspaceRevision) setWorkspaceDir(targetDir);
       return {
         ok: true,
         exists: true,
@@ -549,10 +583,28 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       const targetDir = resolveDir(payload.dir);
       const safeName = sanitizeResourceFilename(payload.name);
       const resourcesDir = path.join(targetDir, 'resources');
-      const destPath = path.join(resourcesDir, safeName);
+      let destPath = path.join(resourcesDir, safeName);
 
       const buf = Buffer.from(payload.fileBase64, 'base64');
       await fsApi.mkdir(resourcesDir, { recursive: true });
+      if (fsApi.realpath) {
+        const workspaceRoot = resolveLocalPath(await fsApi.realpath(targetDir));
+        const resourceRoot = resolveLocalPath(await fsApi.realpath(resourcesDir));
+        const relative = path.relative(workspaceRoot, resourceRoot);
+        if (relative.startsWith('..') || path.isAbsolute(relative)) {
+          throw new Error('Workspace resources directory escapes workspace');
+        }
+        destPath = path.join(resourceRoot, safeName);
+        try {
+          const actualPath = resolveLocalPath(await fsApi.realpath(destPath));
+          const destinationRelative = path.relative(resourceRoot, actualPath);
+          if (destinationRelative.startsWith('..') || path.isAbsolute(destinationRelative)) {
+            throw new Error('Resource path escapes workspace resources directory');
+          }
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+        }
+      }
       await fsApi.writeFile(destPath, buf);
 
       return {
@@ -564,18 +616,17 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
     },
 
     async pullWorkspace(payload: PullWorkspacePayload): Promise<PullWorkspaceResponse> {
-      if (!payload || !Number.isFinite(Number(payload.problemId))) {
-        throw new Error('Valid numeric problemId is required');
+      if (!payload || !isPositiveInteger(payload.problemId)) {
+        throw new Error('Valid positive integer problemId is required');
       }
       const targetDir = resolveDir(payload.dir);
-      if (payload.dir?.trim()) {
-        setWorkspaceDir(targetDir);
-      }
+      const revision = ++workspaceRevision;
       const client = await core.createClient({ profile: payload.profile });
       const project = await core.pullWorkspace(client, Number(payload.problemId), targetDir, {
         includeTests: payload.includeTests,
         includeResources: payload.includeResources,
       });
+      if (revision === workspaceRevision) setWorkspaceDir(targetDir);
       return {
         ok: true,
         dir: targetDir,
@@ -584,8 +635,8 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
     },
 
     async pushWorkspace(payload: PushWorkspacePayload): Promise<PushWorkspaceResponse> {
-      if (!payload || !Number.isFinite(Number(payload.problemId))) {
-        throw new Error('Valid numeric problemId is required');
+      if (!payload || !isPositiveInteger(payload.problemId)) {
+        throw new Error('Valid positive integer problemId is required');
       }
       const targetDir = resolveDir(payload.dir);
       const client = await core.createClient({ profile: payload.profile });
@@ -599,16 +650,42 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       });
     },
 
+    async publishWorkspace(payload: PublishWorkspacePayload): Promise<PublishWorkspaceResponse> {
+      if (!payload || typeof payload !== 'object') {
+        throw new Error('Workspace publish payload is required');
+      }
+      if (payload.problemId !== undefined && !isPositiveInteger(payload.problemId)) {
+        throw new Error('Valid positive integer problemId is required');
+      }
+      if (payload.create !== undefined && typeof payload.create !== 'boolean') {
+        throw new Error('create must be a boolean');
+      }
+      if (payload.create && payload.problemId !== undefined) {
+        throw new Error('Choose either a problemId or create, not both');
+      }
+      const targetDir = resolveDir(payload.dir);
+      const client = await core.createClient({ profile: payload.profile });
+      return core.publishWorkspace(client, targetDir, {
+        problemId: payload.problemId === undefined ? undefined : Number(payload.problemId),
+        create: payload.create,
+        sections: payload.sections,
+        languages: payload.languages,
+        commit: payload.commit,
+        commitMessage: payload.commitMessage,
+        minorChanges: payload.minorChanges,
+      });
+    },
+
     async pickFolder(defaultPath?: string): Promise<string | null> {
       const result = await dialog.showOpenDialog({
         title: 'Select Problem Workspace Folder',
-        defaultPath: defaultPath?.trim() ? path.resolve(defaultPath) : currentWorkspaceDir,
+        defaultPath: defaultPath === undefined ? currentWorkspaceDir : resolveDir(defaultPath),
         properties: ['openDirectory', 'createDirectory'],
       });
       if (result.canceled || !result.filePaths.length) {
         return null;
       }
-      return result.filePaths[0] ?? null;
+      return result.filePaths[0] ? resolveLocalPath(result.filePaths[0]) : null;
     },
 
     async pickFile(options?: PickFileOptions): Promise<PickFileResult | null> {
@@ -621,10 +698,22 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       if (result.canceled || !result.filePaths.length) {
         return null;
       }
-      const filePath = result.filePaths[0];
-      if (!filePath) return null;
+      const selectedPath = result.filePaths[0];
+      if (!selectedPath) return null;
+      const filePath = resolveLocalPath(selectedPath);
+
+      if (fsApi.stat) {
+        const stat = await fsApi.stat(filePath);
+        if (stat.size > MAX_PICK_FILE_BYTES) {
+          const limitMb = Math.round(MAX_PICK_FILE_BYTES / (1024 * 1024));
+          throw new Error(
+            `Selected file "${path.basename(filePath)}" exceeds the ${limitMb} MB IPC size limit (${Math.round(stat.size / (1024 * 1024))} MB).`,
+          );
+        }
+      }
 
       const buf = await fsApi.readFile(filePath);
+      if (buf.length > MAX_PICK_FILE_BYTES) throw new Error('Selected file exceeds IPC size limit');
       const text = tryDecodeUtf8Text(buf);
       return {
         path: filePath,
@@ -640,8 +729,8 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       }
       const defaultName = options.defaultName?.trim() || 'output.bin';
       const defaultPath = path.isAbsolute(defaultName)
-        ? defaultName
-        : path.join(currentWorkspaceDir, path.basename(defaultName));
+        ? resolveLocalPath(defaultName)
+        : path.join(currentWorkspaceDir, sanitizeSuggestedFilename(defaultName));
 
       const result = await dialog.showSaveDialog({
         title: `Save ${path.basename(defaultName)}`,
@@ -667,11 +756,29 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
       if (typeof targetPath !== 'string' || !targetPath.trim()) {
         throw new Error('Target path must be a non-empty string');
       }
-      const resolved = path.resolve(targetPath.trim());
-      const errMsg = await shell.openPath(resolved);
-      if (errMsg) {
-        throw new Error(`Failed to open path "${resolved}": ${errMsg}`);
+      let resolved = resolveLocalPath(targetPath, currentWorkspaceDir);
+      if (fsApi.realpath) resolved = resolveLocalPath(await fsApi.realpath(resolved));
+
+      if (fsApi.stat) {
+        const stat = await fsApi.stat(resolved);
+        if (stat.isDirectory()) {
+          const errMsg = await shell.openPath(resolved);
+          if (errMsg) {
+            throw new Error(`Failed to open directory "${resolved}": ${errMsg}`);
+          }
+          return;
+        }
+        if (stat.isFile()) {
+          if (shell.showItemInFolder) {
+            shell.showItemInFolder(resolved);
+            return;
+          }
+          throw new Error('Refusing to execute file via openPath; showItemInFolder is unavailable.');
+        }
+        throw new Error(`Unsupported target path type: "${resolved}"`);
       }
+
+      throw new Error('Refusing to open path without checking its file type');
     },
 
     async openExternal(url: string): Promise<void> {
@@ -733,7 +840,16 @@ export function createIpcHandlers(deps: IpcHandlerDeps): DesktopIpcHandlers {
 export function registerIpcHandlers(
   ipcMain: Pick<IpcMain, 'handle' | 'removeHandler'>,
   handlers: DesktopIpcHandlers,
+  validateSender: (event: IpcMainInvokeEvent) => boolean = () => false,
 ): void {
+  const registry = ipcMain;
+  ipcMain = {
+    removeHandler: (channel) => registry.removeHandler(channel),
+    handle: (channel, listener) => registry.handle(channel, (event, ...args) => {
+      if (!validateSender(event)) throw new Error('Blocked IPC request from untrusted sender');
+      return listener(event, ...args);
+    }),
+  };
   for (const channel of Object.values(IPC_CHANNELS)) {
     ipcMain.removeHandler(channel);
   }
@@ -761,7 +877,9 @@ export function registerIpcHandlers(
     handlers.prefetchProblem(payload),
   );
 
-  ipcMain.handle(IPC_CHANNELS.GET_WORKSPACE, (_e, dir?: string) => handlers.getWorkspace(dir));
+  ipcMain.handle(IPC_CHANNELS.GET_WORKSPACE, (_e, dir?: string, view?: 'mcp-history') =>
+    view === 'mcp-history' ? handlers.getWorkspace(dir, view) : handlers.getWorkspace(dir),
+  );
   ipcMain.handle(IPC_CHANNELS.INIT_WORKSPACE, (_e, opts?: Record<string, unknown>) =>
     handlers.initWorkspace(opts),
   );
@@ -776,6 +894,9 @@ export function registerIpcHandlers(
   );
   ipcMain.handle(IPC_CHANNELS.PUSH_WORKSPACE, (_e, payload: PushWorkspacePayload) =>
     handlers.pushWorkspace(payload),
+  );
+  ipcMain.handle(IPC_CHANNELS.PUBLISH_WORKSPACE, (_e, payload: PublishWorkspacePayload) =>
+    handlers.publishWorkspace(payload),
   );
 
   ipcMain.handle(IPC_CHANNELS.PICK_FOLDER, (_e, defaultPath?: string) => handlers.pickFolder(defaultPath));

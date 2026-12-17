@@ -4,3 +4,6 @@ export * from './catalog.js';
 export * from './client.js';
 export * from './profiles.js';
 export * from './workspace.js';
+export * from './starter-kit.js';
+export * from './publishing.js';
+export * from './mcp-audit-history.js';

@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import type { Command } from 'commander';
 import chalk from 'chalk';
 import {
+  CHECKER_PRESETS,
+  DEFAULT_CHECKER_PRESET,
   hasProblemWorkspace,
   initProblemWorkspace,
+  publishProblemWorkspace,
   pullProblemFromPolygon,
   pushProblemToPolygon,
   type WorkspaceManifestFormat,
@@ -18,6 +21,14 @@ import { colorizeStepStatus, printInfo, printJson, printSuccess, printWarn } fro
 import { openBrowser, parseCommaList, parseIntStrict, promptInput } from '../utils.js';
 
 const requireFromHere = createRequire(import.meta.url);
+
+function parseWorkspaceProblemId(value: string, t: ReturnType<CliContext['getTranslator']>): number {
+  const problemId = Number(value);
+  if (!/^\d+$/.test(value.trim()) || !Number.isSafeInteger(problemId) || problemId <= 0) {
+    throw new Error(t('cli.errInvalidProblemId', { id: value }));
+  }
+  return problemId;
+}
 
 /**
  * Resolve Electron binary and `@pyp/desktop` app directory if installed locally.
@@ -112,6 +123,9 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
     .option('--output-file <file>', 'Output file (default: stdout)', 'stdout')
     .option('--testset <testset>', 'Default testset name', 'tests')
     .option('--problem-id <id>', 'Associate with an existing Polygon problem ID')
+    .option('--checker <preset>', 'Checker preset (see init --list-checkers)')
+    .option('--no-libraries', 'Skip bundled offline testlib and standard checker sources')
+    .option('--list-checkers', 'List checker presets without creating a workspace', false)
     .option('--format <format>', 'Manifest format (json or yaml)', 'json')
     .option('-f, --force', 'Overwrite existing problem manifest', false)
     .action(
@@ -127,6 +141,9 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
           outputFile: string;
           testset: string;
           problemId?: string;
+          checker?: string;
+          libraries: boolean;
+          listCheckers: boolean;
           format: string;
           force: boolean;
         }
@@ -134,7 +151,18 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
         await ctx.runAction(async () => {
           const t = ctx.getTranslator();
           const out = ctx.getOutput();
+          if (opts.listCheckers || dirArg === 'checkers') {
+            if (out.json) {
+              printJson(out, { defaultChecker: DEFAULT_CHECKER_PRESET, checkers: CHECKER_PRESETS });
+            } else {
+              for (const preset of CHECKER_PRESETS) {
+                out.stdout(`${preset.id}${preset.id === DEFAULT_CHECKER_PRESET ? ' (default)' : ''}: ${preset.description}`);
+              }
+            }
+            return;
+          }
           const targetDir = path.resolve(dirArg ?? '.');
+          const problemId = opts.problemId === undefined ? undefined : parseWorkspaceProblemId(opts.problemId, t);
 
           let problemName = opts.name;
           if (!problemName && !out.json && process.stdin.isTTY) {
@@ -155,7 +183,9 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
           const format: WorkspaceManifestFormat = opts.format === 'yaml' ? 'yaml' : 'json';
           const project = await initProblemWorkspace(targetDir, {
             name: problemName,
-            problemId: opts.problemId ? parseIntStrict(opts.problemId, 'problemId') : undefined,
+            problemId,
+            checker: opts.checker,
+            includeLibraries: opts.libraries,
             languages: langList,
             timeLimit: parseIntStrict(opts.timeLimit, 'timeLimit'),
             memoryLimit: parseIntStrict(opts.memoryLimit, 'memoryLimit'),
@@ -318,6 +348,73 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
       }
     );
 
+  program
+    .command('publish [dir]')
+    .description('Publish a workspace to its remembered Polygon problem or explicitly create one')
+    .option('--create', 'Allow creating a Polygon problem when no ID is remembered', false)
+    .option('--problem-id <id>', 'Publish to an existing Polygon problem and remember its ID',
+      (id: string, ids: string[] = []) => [...ids, id])
+    .option('--sections <list>', 'Comma-separated sections to push')
+    .option('--langs <list>', 'Comma-separated statement languages to push')
+    .option('--testset <testset>', 'Override testset name')
+    .option('--commit', 'Commit changes to Polygon after pushing', false)
+    .option('-m, --message <message>', 'Commit message')
+    .option('--minor', 'Mark commit as minorChanges', false)
+    .option('--stop-on-error', 'Stop immediately on first failed step', false)
+    .action(async (dirArg: string | undefined, opts: {
+      create: boolean;
+      problemId?: string[];
+      sections?: string;
+      langs?: string;
+      testset?: string;
+      commit: boolean;
+      message?: string;
+      minor: boolean;
+      stopOnError: boolean;
+    }) => {
+      await ctx.runAction(async () => {
+        const t = ctx.getTranslator();
+        const [rawProblemId, repeatedProblemId] = opts.problemId ?? [];
+        if (opts.create && rawProblemId !== undefined) {
+          throw new Error('Choose either --problem-id or --create, not both');
+        }
+        if (repeatedProblemId !== undefined) {
+          throw new Error('Specify --problem-id only once');
+        }
+        const problemId = rawProblemId === undefined ? undefined : parseWorkspaceProblemId(rawProblemId, t);
+        const out = ctx.getOutput();
+        const targetDir = path.resolve(dirArg ?? '.');
+        if (!hasProblemWorkspace(targetDir)) {
+          throw new Error(t('cli.errWorkspaceNotFound', { dir: targetDir }));
+        }
+        const result = await publishProblemWorkspace(ctx.getClient(), targetDir, {
+          create: opts.create,
+          problemId,
+          sections: parseCommaList(opts.sections),
+          languages: parseCommaList(opts.langs)?.map((language) => ctx.normalizeStatementLanguage(language)),
+          testset: opts.testset,
+          commit: opts.commit,
+          commitMessage: opts.message,
+          minorChanges: opts.minor,
+          stopOnError: opts.stopOnError,
+        });
+        if (out.json) {
+          printJson(out, result);
+        } else {
+          for (const step of result.steps) {
+            out.stdout(`  ${colorizeStepStatus(step.status)} ${step.section}:${step.action}${step.target ? ` (${step.target})` : ''}${step.message ? ` - ${step.message}` : ''}`);
+          }
+          const message = `${result.created ? 'Created and published' : 'Published'} Polygon problem #${result.problemId}`;
+          if (result.ok) printSuccess(out, message);
+          else printWarn(out, `Publish incomplete for Polygon problem #${result.problemId}`);
+        }
+        if (!result.ok) {
+          if (ctx.runtime.throwOnError) throw new Error('One or more publish steps failed.');
+          process.exitCode = 1;
+        }
+      });
+    });
+
   // -------------------------------------------------------------------------
   // pyp ui / pyp app
   // -------------------------------------------------------------------------
@@ -386,6 +483,7 @@ export function registerWorkspaceCommands(program: Command, ctx: CliContext): vo
             host: opts.host,
             workspaceDir,
             profileStore: ctx.profileStore,
+            requireStaticUi: true,
           });
           printSuccess(out, t('cli.statusServerStarted', { url: started.url }), {
             ok: true,

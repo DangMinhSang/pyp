@@ -1,21 +1,15 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  CheckCircle2,
   Download,
   Edit3,
   FileCode2,
-  FileText,
   FolderOpen,
   Loader2,
   Plus,
   RefreshCw,
   Save,
   Search,
-  Shield,
-  TerminalSquare,
   Upload,
-  Wrench,
-  Zap,
 } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { useI18n } from '../lib/i18n';
@@ -46,20 +40,55 @@ const EMPTY_FILES: PolygonFilesResponse = {
   auxFiles: [],
 };
 
-const CARD_CLS =
-  'rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none';
+const PANEL_CLS =
+  'rounded-lg border border-[#e4e7ec] dark:border-[#2a2e35] bg-white dark:bg-[#1c1f24]';
 const INPUT_CLS =
-  'w-full h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 transition-colors';
+  'w-full h-9 px-3 text-sm rounded-md border border-[#d6dae2] dark:border-[#2a2e35] bg-white dark:bg-[#111316] text-neutral-900 dark:text-[#eceef2] placeholder:text-neutral-400 dark:placeholder:text-[#6b7280] focus:outline-none focus:border-blue-600 dark:focus:border-blue-500 focus:ring-2 focus:ring-blue-500/20 transition-colors';
+const BTN_PRIMARY =
+  'inline-flex items-center justify-center gap-1.5 h-9 px-3.5 text-sm font-medium rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors';
+const BTN_BLUE =
+  'inline-flex items-center justify-center gap-1.5 h-9 px-4 text-sm font-medium rounded-md bg-blue-600 hover:bg-blue-500 text-white disabled:opacity-50 transition-colors';
+const BTN_OUTLINE =
+  'inline-flex items-center justify-center gap-1.5 h-9 px-3 text-sm font-medium rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-white dark:bg-[#1c1f24] text-neutral-700 dark:text-[#eceef2] hover:bg-[#f1f3f6] dark:hover:bg-[#23272e] disabled:opacity-50 transition-colors';
+const BTN_GHOST =
+  'inline-flex items-center justify-center gap-1.5 h-8 px-2.5 text-xs font-medium rounded-md text-neutral-600 dark:text-[#9ca3af] hover:text-neutral-900 dark:hover:text-[#eceef2] hover:bg-[#f1f3f6] dark:hover:bg-[#23272e] disabled:opacity-40 transition-colors';
 
 export function FilesJudgeView() {
+  const { activeProfile, activeProblemId } = useApp();
+  return <FilesJudgePanel key={JSON.stringify([activeProfile, activeProblemId])} />;
+}
+
+function FilesJudgePanel() {
   const {
     activeProblemId,
+    activeProfile,
     activeProblemBundle,
     problemPrefetchState,
-    updateProblemCache,
-    toast,
+    updateProblemCache: updateCache,
+    toast: appToast,
   } = useApp();
   const { t } = useI18n();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const toast = useMemo(() => ({
+    success: (...args: Parameters<typeof appToast.success>) => {
+      if (mountedRef.current) appToast.success(...args);
+    },
+    error: (...args: Parameters<typeof appToast.error>) => {
+      if (mountedRef.current) appToast.error(...args);
+    },
+    warning: (...args: Parameters<typeof appToast.warning>) => {
+      if (mountedRef.current) appToast.warning(...args);
+    },
+  }), [appToast]);
+  const updateProblemCache = useCallback<typeof updateCache>((id, patch) => {
+    if (mountedRef.current) updateCache(id, patch);
+  }, [updateCache]);
+  const callPolygon = useCallback(<T,>(method: string, params: Record<string, unknown>) =>
+    api.callPolygon<T>(method, params, activeProfile ?? undefined), [activeProfile]);
 
   const [subTab, setSubTab] = useState<SubTab>('files');
   const [fileCategory, setFileCategory] = useState<FileCategory>('source');
@@ -93,6 +122,11 @@ export function FilesJudgeView() {
   const [inlineForTypes, setInlineForTypes] = useState('');
   const [inlineStages, setInlineStages] = useState<string[]>([]);
   const [inlineAssets, setInlineAssets] = useState<string[]>([]);
+  const [origResourceProps, setOrigResourceProps] = useState<{
+    forTypes: string;
+    stages: string[];
+    assets: string[];
+  }>({ forTypes: '', stages: [], assets: [] });
   const [loadingInline, setLoadingInline] = useState(false);
   const [savingInline, setSavingInline] = useState(false);
 
@@ -121,83 +155,126 @@ export function FilesJudgeView() {
   const [settingJudge, setSettingJudge] = useState(false);
 
   const fallbackFetchedRef = useRef<number | null>(null);
+  const loadSeqRef = useRef(0);
+  const fileOpenSeqRef = useRef(0);
+  const fileModalSeqRef = useRef(0);
+  const validatorModalSeqRef = useRef(0);
+  const savingRef = useRef(new Set<string>());
+  const judgeDirtyRef = useRef(new Set<string>());
+  const judgeDraftRef = useRef({ checkerInput, validatorInput, interactorInput });
+  judgeDraftRef.current = { checkerInput, validatorInput, interactorInput };
+  const [inlineLoadError, setInlineLoadError] = useState(false);
+  const activeProblemIdRef = useRef<number | null>(activeProblemId);
+  activeProblemIdRef.current = activeProblemId;
 
   const isPrefetchingThis = Boolean(
     problemPrefetchState?.loading && problemPrefetchState.problemId === activeProblemId
   );
 
   const loadAll = useCallback(async () => {
-    if (!activeProblemId) return;
+    if (!activeProblemId || !mountedRef.current) return;
+    const targetProblemId = activeProblemId;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const [filesRes, chkRes, valRes, intRes, valTestsRes] = await Promise.all([
-        api
-          .callPolygon<PolygonFilesResponse>('problem.files', { problemId: activeProblemId })
-          .catch(() => EMPTY_FILES),
-        api
-          .callPolygon<string>('problem.checker', { problemId: activeProblemId })
-          .catch(() => ''),
-        api
-          .callPolygon<string>('problem.validator', { problemId: activeProblemId })
-          .catch(() => ''),
-        api
-          .callPolygon<string>('problem.interactor', { problemId: activeProblemId })
-          .catch(() => ''),
-        api
-          .callPolygon<PolygonValidatorTest[]>('problem.validatorTests', {
-            problemId: activeProblemId,
-          })
-          .catch(() => []),
+      const [filesRes, chkRes, valRes, intRes, valTestsRes] = await Promise.allSettled([
+        callPolygon<PolygonFilesResponse>('problem.files', {
+          problemId: targetProblemId,
+        }),
+        callPolygon<string>('problem.checker', { problemId: targetProblemId }),
+        callPolygon<string>('problem.validator', { problemId: targetProblemId }),
+        callPolygon<string>('problem.interactor', { problemId: targetProblemId }),
+        callPolygon<PolygonValidatorTest[]>('problem.validatorTests', {
+          problemId: targetProblemId,
+        }),
       ]);
 
-      const nextFiles: PolygonFilesResponse = {
-        sourceFiles: filesRes?.sourceFiles ?? [],
-        resourceFiles: filesRes?.resourceFiles ?? [],
-        auxFiles: filesRes?.auxFiles ?? [],
-      };
-      const chk = typeof chkRes === 'string' ? chkRes : '';
-      const val = typeof valRes === 'string' ? valRes : '';
-      const inter = typeof intRes === 'string' ? intRes : '';
-      const nextValTests = Array.isArray(valTestsRes) ? valTestsRes : [];
+      if (loadSeqRef.current !== seq || (!mountedRef.current || activeProblemIdRef.current !== targetProblemId)) {
+        return;
+      }
 
-      setFilesData(nextFiles);
-      setChecker(chk);
-      setCheckerInput(chk);
-      setValidator(val);
-      setValidatorInput(val);
-      setInteractor(inter);
-      setInteractorInput(inter);
-      setValidatorTests(nextValTests);
+      const patch: Partial<{
+        files: PolygonFilesResponse;
+        checker: string;
+        validator: string;
+        interactor: string;
+        validatorTests: PolygonValidatorTest[];
+      }> = {};
 
-      updateProblemCache(activeProblemId, {
-        files: nextFiles,
-        checker: chk,
-        validator: val,
-        interactor: inter,
-        validatorTests: nextValTests,
-      });
+      if (filesRes.status === 'fulfilled' && filesRes.value) {
+        const nextFiles: PolygonFilesResponse = {
+          sourceFiles: filesRes.value.sourceFiles ?? [],
+          resourceFiles: filesRes.value.resourceFiles ?? [],
+          auxFiles: filesRes.value.auxFiles ?? [],
+        };
+        setFilesData(nextFiles);
+        patch.files = nextFiles;
+      } else if (filesRes.status === 'rejected') {
+        const msg =
+          filesRes.reason instanceof Error
+            ? filesRes.reason.message
+            : String(filesRes.reason);
+        toast.error(msg);
+      }
+
+      if (chkRes.status === 'fulfilled' && typeof chkRes.value === 'string') {
+        setChecker(chkRes.value);
+        if (!judgeDirtyRef.current.has('checker')) setCheckerInput(chkRes.value);
+        patch.checker = chkRes.value;
+      }
+
+      if (valRes.status === 'fulfilled' && typeof valRes.value === 'string') {
+        setValidator(valRes.value);
+        if (!judgeDirtyRef.current.has('validator')) setValidatorInput(valRes.value);
+        patch.validator = valRes.value;
+      }
+
+      if (intRes.status === 'fulfilled' && typeof intRes.value === 'string') {
+        setInteractor(intRes.value);
+        if (!judgeDirtyRef.current.has('interactor')) setInteractorInput(intRes.value);
+        patch.interactor = intRes.value;
+      }
+
+      if (valTestsRes.status === 'fulfilled' && Array.isArray(valTestsRes.value)) {
+        setValidatorTests(valTestsRes.value);
+        patch.validatorTests = valTestsRes.value;
+      }
+
+      if (Object.keys(patch).length > 0) {
+        updateProblemCache(targetProblemId, patch);
+      }
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (loadSeqRef.current === seq && (mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq && (mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setLoading(false);
+      }
     }
-  }, [activeProblemId, toast, updateProblemCache]);
+  }, [activeProblemId, callPolygon, toast, updateProblemCache]);
 
-  // Reset editor selection on activeProblemId change
+  // Reset editor selection & state cleanly on problem switch
   useEffect(() => {
+    loadSeqRef.current++;
+    fileOpenSeqRef.current++;
     fallbackFetchedRef.current = null;
+    setLoading(false);
+    setLoadingInline(false);
     setSelectedFile(null);
     setInlineContent('');
-    if (!activeProblemBundle) {
-      setFilesData(EMPTY_FILES);
-      setChecker('');
-      setCheckerInput('');
-      setValidator('');
-      setValidatorInput('');
-      setInteractor('');
-      setInteractorInput('');
-      setValidatorTests([]);
-    }
+    setOrigResourceProps({ forTypes: '', stages: [], assets: [] });
+    setFilesData(activeProblemBundle?.files ?? EMPTY_FILES);
+    const chk = activeProblemBundle?.checker ?? '';
+    const val = activeProblemBundle?.validator ?? '';
+    const inter = activeProblemBundle?.interactor ?? '';
+    setChecker(chk);
+    setCheckerInput(chk);
+    setValidator(val);
+    setValidatorInput(val);
+    setInteractor(inter);
+    setInteractorInput(inter);
+    setValidatorTests(activeProblemBundle?.validatorTests ?? []);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeProblemId]);
 
@@ -211,21 +288,21 @@ export function FilesJudgeView() {
   useEffect(() => {
     if (activeProblemBundle?.checker !== undefined) {
       setChecker(activeProblemBundle.checker);
-      setCheckerInput(activeProblemBundle.checker);
+      if (!judgeDirtyRef.current.has('checker')) setCheckerInput(activeProblemBundle.checker);
     }
   }, [activeProblemId, activeProblemBundle?.checker]);
 
   useEffect(() => {
     if (activeProblemBundle?.validator !== undefined) {
       setValidator(activeProblemBundle.validator);
-      setValidatorInput(activeProblemBundle.validator);
+      if (!judgeDirtyRef.current.has('validator')) setValidatorInput(activeProblemBundle.validator);
     }
   }, [activeProblemId, activeProblemBundle?.validator]);
 
   useEffect(() => {
     if (activeProblemBundle?.interactor !== undefined) {
       setInteractor(activeProblemBundle.interactor);
-      setInteractorInput(activeProblemBundle.interactor);
+      if (!judgeDirtyRef.current.has('interactor')) setInteractorInput(activeProblemBundle.interactor);
     }
   }, [activeProblemId, activeProblemBundle?.interactor]);
 
@@ -235,26 +312,19 @@ export function FilesJudgeView() {
     }
   }, [activeProblemId, activeProblemBundle?.validatorTests]);
 
-  // Fallback fetch ONLY if missing from cache AND not currently prefetching
+  // Fallback fetch ONLY when bundle hasn't loaded yet AND not currently prefetching
   useEffect(() => {
     if (!activeProblemId || isPrefetchingThis) return;
-    const hasAll =
-      activeProblemBundle?.files !== undefined &&
-      activeProblemBundle?.checker !== undefined &&
-      activeProblemBundle?.validator !== undefined &&
-      activeProblemBundle?.validatorTests !== undefined &&
-      activeProblemBundle?.interactor !== undefined;
-    if (!hasAll && fallbackFetchedRef.current !== activeProblemId) {
+    const bundleLoaded = Boolean(activeProblemBundle?.loadedAt);
+    const hasFiles = activeProblemBundle?.files !== undefined;
+    if (!bundleLoaded && !hasFiles && fallbackFetchedRef.current !== activeProblemId) {
       fallbackFetchedRef.current = activeProblemId;
       void loadAll();
     }
   }, [
     activeProblemId,
+    activeProblemBundle?.loadedAt,
     activeProblemBundle?.files,
-    activeProblemBundle?.checker,
-    activeProblemBundle?.validator,
-    activeProblemBundle?.validatorTests,
-    activeProblemBundle?.interactor,
     isPrefetchingThis,
     loadAll,
   ]);
@@ -296,34 +366,84 @@ export function FilesJudgeView() {
   }
 
   const selectFileForEditor = async (file: PolygonFile, cat: FileCategory) => {
+    const targetProblemId = activeProblemId;
+    const seq = ++fileOpenSeqRef.current;
+    setSavingInline(false);
+    setInlineLoadError(false);
+    const initForTypes = file.resourceAdvancedProperties?.forTypes ?? '';
+    const initStages = file.resourceAdvancedProperties?.stages ?? [];
+    const initAssets = file.resourceAdvancedProperties?.assets ?? [];
+
     setSelectedFile({ name: file.name, category: cat });
     setInlineSourceType(file.sourceType ?? '');
-    setInlineForTypes(file.resourceAdvancedProperties?.forTypes ?? '');
-    setInlineStages(file.resourceAdvancedProperties?.stages ?? []);
-    setInlineAssets(file.resourceAdvancedProperties?.assets ?? []);
+    setInlineForTypes(initForTypes);
+    setInlineStages(initStages);
+    setInlineAssets(initAssets);
+    setOrigResourceProps({
+      forTypes: initForTypes,
+      stages: initStages,
+      assets: initAssets,
+    });
     setInlineContent('');
     setLoadingInline(true);
     try {
-      const content = await api.callPolygon<string>('problem.viewFile', {
-        problemId: activeProblemId,
+      const content = await callPolygon<string>('problem.viewFile', {
+        problemId: targetProblemId,
         type: cat,
         name: file.name,
       });
+      if (fileOpenSeqRef.current !== seq || (!mountedRef.current || activeProblemIdRef.current !== targetProblemId)) {
+        return;
+      }
       setInlineContent(typeof content === 'string' ? content : String(content ?? ''));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (fileOpenSeqRef.current === seq && (mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setInlineLoadError(true);
+        toast.error(err instanceof Error ? err.message : String(err));
+      }
     } finally {
-      setLoadingInline(false);
+      if (fileOpenSeqRef.current === seq && (mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setLoadingInline(false);
+      }
     }
   };
 
   const handleSaveInlineFile = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedFile) return;
+    if (!selectedFile || loadingInline || inlineLoadError || savingRef.current.has('inline')) return;
+    savingRef.current.add('inline');
+    const seq = fileOpenSeqRef.current;
+    const targetProblemId = activeProblemId;
     setSavingInline(true);
     try {
-      await api.callPolygon('problem.saveFile', {
-        problemId: activeProblemId,
+      const trimmedForTypes = inlineForTypes.trim();
+      const forTypesParam =
+        selectedFile.category === 'resource'
+          ? trimmedForTypes
+            ? trimmedForTypes
+            : origResourceProps.forTypes
+              ? ''
+              : undefined
+          : undefined;
+      const stagesParam =
+        selectedFile.category === 'resource'
+          ? inlineStages.length > 0
+            ? inlineStages.join(';')
+            : origResourceProps.stages.length > 0
+              ? ''
+              : undefined
+          : undefined;
+      const assetsParam =
+        selectedFile.category === 'resource'
+          ? inlineAssets.length > 0
+            ? inlineAssets.join(';')
+            : origResourceProps.assets.length > 0
+              ? ''
+              : undefined
+          : undefined;
+
+      await callPolygon('problem.saveFile', {
+        problemId: targetProblemId,
         type: selectedFile.category,
         name: selectedFile.name,
         file: inlineContent,
@@ -331,29 +451,31 @@ export function FilesJudgeView() {
           selectedFile.category === 'source' && inlineSourceType.trim()
             ? inlineSourceType.trim()
             : undefined,
-        forTypes:
-          selectedFile.category === 'resource' && inlineForTypes.trim()
-            ? inlineForTypes.trim()
-            : undefined,
-        stages:
-          selectedFile.category === 'resource' && inlineStages.length > 0
-            ? inlineStages.join(';')
-            : undefined,
-        assets:
-          selectedFile.category === 'resource' && inlineAssets.length > 0
-            ? inlineAssets.join(';')
-            : undefined,
+        forTypes: forTypesParam,
+        stages: stagesParam,
+        assets: assetsParam,
       });
+
+      if (mountedRef.current && fileOpenSeqRef.current === seq) {
+        setOrigResourceProps({
+          forTypes: trimmedForTypes,
+          stages: [...inlineStages],
+          assets: [...inlineAssets],
+        });
+      }
       toast.success(t('files.fileSaved', { name: selectedFile.name }));
       await loadAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingInline(false);
+      savingRef.current.delete('inline');
+      if (mountedRef.current && fileOpenSeqRef.current === seq) setSavingInline(false);
     }
   };
 
   const openNewFileModal = (mode: 'create' | 'upload') => {
+    fileModalSeqRef.current++;
+    setSavingFile(false);
     setFileModalMode(mode);
     setEditFileType(fileCategory);
     setEditFileName('');
@@ -373,10 +495,15 @@ export function FilesJudgeView() {
       toast.warning(`${t('files.filename')} ${t('common.required')}`);
       return;
     }
+    const targetProblemId = activeProblemId;
+    if (savingRef.current.has('file')) return;
+    savingRef.current.add('file');
+    const seq = fileModalSeqRef.current;
+    const selectionSeq = fileOpenSeqRef.current;
     setSavingFile(true);
     try {
       const commonParams: Record<string, unknown> = {
-        problemId: activeProblemId,
+        problemId: targetProblemId,
         type: editFileType,
         name: targetName,
         sourceType: editFileType === 'source' && editSourceType ? editSourceType : undefined,
@@ -394,32 +521,42 @@ export function FilesJudgeView() {
       if (fileModalMode === 'upload' && uploadBinaryFile) {
         await api.uploadPolygonFile('problem.saveFile', {
           file: uploadBinaryFile,
+          profile: activeProfile ?? undefined,
           fileField: 'file',
           params: commonParams,
         });
       } else {
-        await api.callPolygon('problem.saveFile', {
+        await callPolygon('problem.saveFile', {
           ...commonParams,
           file: editFileContent,
         });
       }
 
+      if (!mountedRef.current || fileModalSeqRef.current !== seq) return;
       toast.success(t('files.fileSaved', { name: targetName }));
       setFileModalOpen(false);
       setFileCategory(editFileType);
       await loadAll();
-      if (fileModalMode === 'create') {
+      if (fileModalMode === 'create' && mountedRef.current && fileOpenSeqRef.current === selectionSeq) {
+        fileOpenSeqRef.current++;
+        setLoadingInline(false);
         setSelectedFile({ name: targetName, category: editFileType });
         setInlineContent(editFileContent);
         setInlineSourceType(editSourceType);
         setInlineForTypes(editForTypes);
         setInlineStages(editStages);
         setInlineAssets(editAssets);
+        setOrigResourceProps({
+          forTypes: editForTypes.trim(),
+          stages: [...editStages],
+          assets: [...editAssets],
+        });
       }
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingFile(false);
+      savingRef.current.delete('file');
+      if (mountedRef.current && fileModalSeqRef.current === seq) setSavingFile(false);
     }
   };
 
@@ -428,75 +565,123 @@ export function FilesJudgeView() {
       const res = await api.downloadPolygon(
         'problem.viewFile',
         { problemId: activeProblemId, type: cat, name },
-        name
+        name,
+        activeProfile ?? undefined
       );
-      if (res.savedPath) toast.success(`Saved to ${res.savedPath}`);
+      if (res.savedPath) toast.success(`${t('common.saved')} (${res.savedPath})`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleSetChecker = async (target?: string) => {
+    if (savingRef.current.has('judge')) return;
     const val = (target ?? checkerInput).trim();
     if (!val) return;
+    const targetProblemId = activeProblemId;
+    const source = judgeDraftRef.current.checkerInput;
+    loadSeqRef.current++;
+    setLoading(false);
+    savingRef.current.add('judge');
     setSettingJudge(true);
     try {
-      await api.callPolygon('problem.setChecker', {
-        problemId: activeProblemId,
+      await callPolygon('problem.setChecker', {
+        problemId: targetProblemId,
         checker: val,
       });
-      setChecker(val);
-      setCheckerInput(val);
-      updateProblemCache(activeProblemId, { checker: val });
+      if (!mountedRef.current) return;
+      loadSeqRef.current++;
+      setLoading(false);
+      if ((mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setChecker(val);
+        if (judgeDraftRef.current.checkerInput === source) {
+          judgeDirtyRef.current.delete('checker');
+          setCheckerInput(val);
+        }
+      }
+      updateProblemCache(targetProblemId, { checker: val });
       toast.success(`${t('files.checker')}: ${val}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSettingJudge(false);
+      savingRef.current.delete('judge');
+      if (mountedRef.current) setSettingJudge(false);
     }
   };
 
   const handleSetValidator = async (target?: string) => {
+    if (savingRef.current.has('judge')) return;
     const val = (target ?? validatorInput).trim();
     if (!val) return;
+    const targetProblemId = activeProblemId;
+    const source = judgeDraftRef.current.validatorInput;
+    loadSeqRef.current++;
+    setLoading(false);
+    savingRef.current.add('judge');
     setSettingJudge(true);
     try {
-      await api.callPolygon('problem.setValidator', {
-        problemId: activeProblemId,
+      await callPolygon('problem.setValidator', {
+        problemId: targetProblemId,
         validator: val,
       });
-      setValidator(val);
-      setValidatorInput(val);
-      updateProblemCache(activeProblemId, { validator: val });
+      if (!mountedRef.current) return;
+      loadSeqRef.current++;
+      setLoading(false);
+      if ((mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setValidator(val);
+        if (judgeDraftRef.current.validatorInput === source) {
+          judgeDirtyRef.current.delete('validator');
+          setValidatorInput(val);
+        }
+      }
+      updateProblemCache(targetProblemId, { validator: val });
       toast.success(`${t('files.validator')}: ${val}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSettingJudge(false);
+      savingRef.current.delete('judge');
+      if (mountedRef.current) setSettingJudge(false);
     }
   };
 
   const handleSetInteractor = async (target?: string) => {
+    if (savingRef.current.has('judge')) return;
     const val = (target ?? interactorInput).trim();
     if (!val) return;
+    const targetProblemId = activeProblemId;
+    const source = judgeDraftRef.current.interactorInput;
+    loadSeqRef.current++;
+    setLoading(false);
+    savingRef.current.add('judge');
     setSettingJudge(true);
     try {
-      await api.callPolygon('problem.setInteractor', {
-        problemId: activeProblemId,
+      await callPolygon('problem.setInteractor', {
+        problemId: targetProblemId,
         interactor: val,
       });
-      setInteractor(val);
-      setInteractorInput(val);
-      updateProblemCache(activeProblemId, { interactor: val });
+      if (!mountedRef.current) return;
+      loadSeqRef.current++;
+      setLoading(false);
+      if ((mountedRef.current && activeProblemIdRef.current === targetProblemId)) {
+        setInteractor(val);
+        if (judgeDraftRef.current.interactorInput === source) {
+          judgeDirtyRef.current.delete('interactor');
+          setInteractorInput(val);
+        }
+      }
+      updateProblemCache(targetProblemId, { interactor: val });
       toast.success(`${t('files.interactor')}: ${val}`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSettingJudge(false);
+      savingRef.current.delete('judge');
+      if (mountedRef.current) setSettingJudge(false);
     }
   };
 
   const openAddValidatorTest = () => {
+    validatorModalSeqRef.current++;
+    setSavingValTest(false);
     const nextIdx =
       validatorTests.reduce((mx, item) => Math.max(mx, item.index), 0) + 1;
     setValTestIndex(nextIdx);
@@ -508,6 +693,8 @@ export function FilesJudgeView() {
   };
 
   const openEditValidatorTest = (vt: PolygonValidatorTest) => {
+    validatorModalSeqRef.current++;
+    setSavingValTest(false);
     setValTestIndex(vt.index);
     setValTestInput(vt.input || '');
     const v = vt.expectedVerdict ?? vt.verdict;
@@ -519,9 +706,12 @@ export function FilesJudgeView() {
 
   const handleSaveValidatorTest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (savingRef.current.has('validatorTest')) return;
+    savingRef.current.add('validatorTest');
+    const seq = validatorModalSeqRef.current;
     setSavingValTest(true);
     try {
-      await api.callPolygon('problem.saveValidatorTest', {
+      await callPolygon('problem.saveValidatorTest', {
         problemId: activeProblemId,
         testIndex: valTestIndex,
         testInput: valTestInput,
@@ -530,12 +720,13 @@ export function FilesJudgeView() {
         testset: valTestTestset.trim() || undefined,
       });
       toast.success(t('tests.testSaved', { index: valTestIndex }));
-      setValTestModalOpen(false);
+      if (mountedRef.current && validatorModalSeqRef.current === seq) setValTestModalOpen(false);
       await loadAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingValTest(false);
+      savingRef.current.delete('validatorTest');
+      if (mountedRef.current && validatorModalSeqRef.current === seq) setSavingValTest(false);
     }
   };
 
@@ -543,31 +734,30 @@ export function FilesJudgeView() {
     setter(list.includes(value) ? list.filter((x) => x !== value) : [...list, value]);
   };
 
+  const bundleLoaded = Boolean(activeProblemBundle?.loadedAt);
   const hasDataForCurrentTab =
-    subTab === 'files'
+    bundleLoaded ||
+    (subTab === 'files'
       ? activeProblemBundle?.files !== undefined
       : subTab === 'checker'
         ? activeProblemBundle?.checker !== undefined
         : subTab === 'validator'
           ? activeProblemBundle?.validator !== undefined ||
             activeProblemBundle?.validatorTests !== undefined
-          : activeProblemBundle?.interactor !== undefined;
+          : activeProblemBundle?.interactor !== undefined);
 
   const showTabSpinner = !hasDataForCurrentTab && (loading || isPrefetchingThis);
 
   const renderLoadingCard = () => (
     <div
       className={cn(
-        CARD_CLS,
-        'py-20 px-6 flex flex-col items-center justify-center gap-4 text-center'
+        PANEL_CLS,
+        'py-16 px-6 flex flex-col items-center justify-center gap-3 text-center'
       )}
     >
-      <div className="relative flex items-center justify-center w-14 h-14">
-        <span className="absolute inset-0 rounded-full border-4 border-indigo-500/20 border-t-indigo-500 animate-spin" />
-        <Loader2 className="w-6 h-6 text-indigo-500 animate-spin" />
-      </div>
+      <Loader2 className="w-6 h-6 text-blue-600 dark:text-blue-400 animate-spin" />
       <div className="space-y-1">
-        <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+        <div className="text-sm font-medium text-neutral-900 dark:text-[#eceef2]">
           {isPrefetchingThis && problemPrefetchState
             ? t('problems.fetchingProblem', {
                 id: activeProblemId,
@@ -576,14 +766,14 @@ export function FilesJudgeView() {
               })
             : t('common.fetching')}
         </div>
-        <p className="text-sm text-slate-500 dark:text-slate-400 font-mono">
-          Problem #{activeProblemId}
+        <p className="text-xs text-neutral-500 dark:text-[#6b7280] font-mono tabular-nums">
+          #{activeProblemId}
         </p>
       </div>
       {isPrefetchingThis && problemPrefetchState && problemPrefetchState.totalCount > 0 && (
-        <div className="w-full max-w-xs h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+        <div className="w-full max-w-xs h-1.5 rounded-full bg-neutral-200 dark:bg-[#2a2e35] overflow-hidden">
           <div
-            className="h-full bg-indigo-500 transition-all duration-300 rounded-full"
+            className="h-full bg-blue-600 dark:bg-blue-500 transition-all duration-300"
             style={{
               width: `${Math.min(
                 100,
@@ -599,39 +789,20 @@ export function FilesJudgeView() {
   );
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 flex items-center gap-3">
-            <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25">
-              <FileCode2 className="w-5 h-5" />
+      <div className="flex flex-wrap items-center justify-between gap-3 pb-4 border-b border-[#e4e7ec] dark:border-[#2a2e35]">
+        <div className="space-y-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="text-lg font-semibold tracking-tight text-neutral-900 dark:text-[#eceef2]">
+              {t('files.title')}
+            </h1>
+            <span className="font-mono text-xs tabular-nums px-2 py-0.5 rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#16181c] text-neutral-600 dark:text-[#9ca3af]">
+              #{activeProblemId}
             </span>
-            <span>{t('files.title')}</span>
-          </h1>
-          <div className="flex flex-wrap items-center gap-2.5 mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
-              Problem #{activeProblemId}
-            </span>
-            {checker && (
-              <>
-                <span className="text-slate-300 dark:text-slate-600">•</span>
-                <span className="text-xs font-mono text-emerald-700 dark:text-emerald-300">
-                  {t('files.checker')}: {checker}
-                </span>
-              </>
-            )}
-            {validator && (
-              <>
-                <span className="text-slate-300 dark:text-slate-600">•</span>
-                <span className="text-xs font-mono text-sky-700 dark:text-sky-300">
-                  {t('files.validator')}: {validator}
-                </span>
-              </>
-            )}
-            {isPrefetchingThis && problemPrefetchState ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-xs font-medium text-indigo-700 dark:text-indigo-300">
-                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            {isPrefetchingThis && problemPrefetchState && (
+              <span className="inline-flex items-center gap-1.5 text-xs text-neutral-500 dark:text-[#9ca3af] tabular-nums">
+                <Loader2 className="w-3.5 h-3.5 animate-spin text-blue-600 dark:text-blue-400" />
                 <span>
                   {t('problems.fetchingProblem', {
                     id: activeProblemId,
@@ -640,111 +811,127 @@ export function FilesJudgeView() {
                   })}
                 </span>
               </span>
-            ) : activeProblemBundle?.files !== undefined && !loading ? (
-              <Badge tone="emerald">
-                <Zap className="w-3 h-3" />
-                {t('problems.cachedReady')}
-              </Badge>
-            ) : null}
+            )}
           </div>
+          {(checker || validator || interactor) && (
+            <div className="flex flex-wrap items-center gap-3 text-xs font-mono text-neutral-500 dark:text-[#9ca3af]">
+              {checker && (
+                <span>
+                  {t('files.checker')}:{' '}
+                  <span className="text-neutral-800 dark:text-[#eceef2]">{checker}</span>
+                </span>
+              )}
+              {validator && (
+                <span>
+                  {t('files.validator')}:{' '}
+                  <span className="text-neutral-800 dark:text-[#eceef2]">{validator}</span>
+                </span>
+              )}
+              {interactor && (
+                <span>
+                  {t('files.interactor')}:{' '}
+                  <span className="text-neutral-800 dark:text-[#eceef2]">{interactor}</span>
+                </span>
+              )}
+            </div>
+          )}
         </div>
 
         <button
           type="button"
           disabled={loading}
           onClick={() => void loadAll()}
-          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+          className={BTN_OUTLINE}
         >
-          <RefreshCw className={cn('w-4 h-4', (loading || isPrefetchingThis) && 'animate-spin')} />
+          <RefreshCw
+            className={cn('w-3.5 h-3.5', (loading || isPrefetchingThis) && 'animate-spin')}
+          />
           <span>{t('common.refresh')}</span>
         </button>
       </div>
 
-      {/* Top Segmented Tabs */}
-      <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-900/90 p-1.5">
-        {(
-          [
-            {
-              id: 'files',
-              label: t('nav.files'),
-              icon: FileCode2,
-              meta: String(totalFilesCount),
-            },
-            {
-              id: 'checker',
-              label: t('files.checker'),
-              icon: CheckCircle2,
-              meta: checker ? '✓' : undefined,
-            },
-            {
-              id: 'validator',
-              label: `${t('files.validator')} & ${t('files.validatorTests')}`,
-              icon: Shield,
-              meta: validatorTests.length > 0 ? String(validatorTests.length) : undefined,
-            },
-            {
-              id: 'interactor',
-              label: t('files.interactor'),
-              icon: TerminalSquare,
-              meta: interactor ? '✓' : undefined,
-            },
-          ] as Array<{
-            id: SubTab;
-            label: string;
-            icon: React.ComponentType<{ className?: string }>;
-            meta?: string;
-          }>
-        ).map((tab) => {
-          const Icon = tab.icon;
-          const active = subTab === tab.id;
-          return (
+      {/* Segmented Navigation Bar */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="inline-flex flex-wrap items-center gap-0.5 rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f6f7f9] dark:bg-[#111316] p-0.5">
+          {(
+            [
+              { id: 'files', label: t('nav.files'), meta: String(totalFilesCount) },
+              { id: 'checker', label: t('files.checker'), meta: checker ? '✓' : undefined },
+              {
+                id: 'validator',
+                label: `${t('files.validator')} & ${t('files.validatorTests')}`,
+                meta: validatorTests.length > 0 ? String(validatorTests.length) : undefined,
+              },
+              {
+                id: 'interactor',
+                label: t('files.interactor'),
+                meta: interactor ? '✓' : undefined,
+              },
+            ] as Array<{ id: SubTab; label: string; meta?: string }>
+          ).map((tab) => {
+            const active = subTab === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                onClick={() => setSubTab(tab.id)}
+                className={cn(
+                  'inline-flex items-center gap-2 px-3 py-1.5 rounded-md text-sm transition-colors',
+                  active
+                    ? 'bg-white dark:bg-[#23272e] text-neutral-900 dark:text-[#eceef2] font-medium shadow-sm'
+                    : 'text-neutral-600 dark:text-[#9ca3af] hover:text-neutral-900 dark:hover:text-[#eceef2]'
+                )}
+              >
+                <span>{tab.label}</span>
+                {tab.meta && (
+                  <span className="font-mono text-xs tabular-nums text-neutral-500 dark:text-[#9ca3af]">
+                    {tab.meta}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+
+        {subTab === 'files' && (
+          <div className="flex items-center gap-2">
             <button
-              key={tab.id}
               type="button"
-              onClick={() => setSubTab(tab.id)}
-              className={cn(
-                'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors',
-                active
-                  ? 'bg-indigo-600 text-white shadow-sm'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-800'
-              )}
+              onClick={() => openNewFileModal('upload')}
+              className={BTN_OUTLINE}
             >
-              <Icon className="w-4 h-4" />
-              <span>{tab.label}</span>
-              {tab.meta && (
-                <span
-                  className={cn(
-                    'px-2 py-0.5 text-xs font-mono font-semibold rounded-md',
-                    active
-                      ? 'bg-white/20 text-white'
-                      : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
-                  )}
-                >
-                  {tab.meta}
-                </span>
-              )}
+              <Upload className="w-3.5 h-3.5" />
+              <span>{t('files.uploadFile')}</span>
             </button>
-          );
-        })}
+            <button
+              type="button"
+              onClick={() => openNewFileModal('create')}
+              className={BTN_PRIMARY}
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>{t('files.newFile')}</span>
+            </button>
+          </div>
+        )}
       </div>
 
       {showTabSpinner ? (
         renderLoadingCard()
       ) : (
         <>
-          {/* FILES TAB — Master-Detail Split */}
+          {/* FILES TAB — Edge-aligned VS Code Master-Detail Split */}
           {subTab === 'files' && (
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-              {/* Left Master Pane: File Explorer */}
-              <div
-                className={cn(
-                  CARD_CLS,
-                  'lg:col-span-5 xl:col-span-4 overflow-hidden flex flex-col max-h-[75vh]'
-                )}
-              >
-                <div className="p-4 border-b border-slate-200 dark:border-slate-800 space-y-3 shrink-0">
-                  {/* Category Segmented Control */}
-                  <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 dark:bg-slate-950 p-1 border border-slate-200 dark:border-slate-800">
+            <div
+              className={cn(
+                PANEL_CLS,
+                'overflow-hidden flex flex-col lg:flex-row min-h-[540px]'
+              )}
+            >
+              {/* Left Explorer Pane */}
+              <div className="w-full lg:w-80 shrink-0 border-b lg:border-b-0 lg:border-r border-[#e4e7ec] dark:border-[#2a2e35] flex flex-col bg-[#f8f9fb] dark:bg-[#16181c] max-h-[72vh] lg:max-h-[75vh]">
+                <div className="p-3 border-b border-[#e4e7ec] dark:border-[#2a2e35] space-y-2.5 shrink-0">
+                  {/* Category Tabs */}
+                  <div className="grid grid-cols-3 gap-0.5 rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-white dark:bg-[#111316] p-0.5">
                     {(
                       [
                         {
@@ -769,55 +956,36 @@ export function FilesJudgeView() {
                         type="button"
                         onClick={() => setFileCategory(cat.id)}
                         className={cn(
-                          'flex flex-col items-center justify-center px-2 py-2 rounded-lg text-xs font-semibold transition-colors text-center',
+                          'flex flex-col items-center justify-center px-1.5 py-1.5 rounded text-xs transition-colors',
                           fileCategory === cat.id
-                            ? 'bg-white dark:bg-slate-800 text-indigo-700 dark:text-indigo-300 shadow-sm'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                            ? 'bg-[#f1f3f6] dark:bg-[#23272e] text-neutral-900 dark:text-[#eceef2] font-semibold'
+                            : 'text-neutral-500 dark:text-[#9ca3af] hover:text-neutral-900 dark:hover:text-[#eceef2]'
                         )}
                       >
                         <span className="truncate max-w-full">{cat.label}</span>
-                        <span className="font-mono text-xs opacity-80 mt-0.5">{cat.count}</span>
+                        <span className="font-mono tabular-nums opacity-75">{cat.count}</span>
                       </button>
                     ))}
                   </div>
 
-                  {/* Search + Action buttons */}
+                  {/* Search */}
                   <div className="relative">
-                    <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <Search className="w-3.5 h-3.5 text-neutral-400 dark:text-[#6b7280] absolute left-3 top-1/2 -translate-y-1/2" />
                     <input
                       type="text"
                       value={fileSearch}
                       onChange={(e) => setFileSearch(e.target.value)}
                       placeholder={t('common.searchPlaceholder')}
-                      className={cn(INPUT_CLS, 'pl-10')}
+                      className={cn(INPUT_CLS, 'pl-8')}
                     />
-                  </div>
-
-                  <div className="grid grid-cols-2 gap-2">
-                    <button
-                      type="button"
-                      onClick={() => openNewFileModal('create')}
-                      className="inline-flex items-center justify-center gap-1.5 h-10 px-3 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
-                    >
-                      <Plus className="w-4 h-4" />
-                      <span className="truncate">{t('files.newFile')}</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => openNewFileModal('upload')}
-                      className="inline-flex items-center justify-center gap-1.5 h-10 px-3 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
-                    >
-                      <Upload className="w-4 h-4 text-emerald-500" />
-                      <span className="truncate">{t('files.uploadFile')}</span>
-                    </button>
                   </div>
                 </div>
 
                 {/* File List */}
-                <div className="overflow-y-auto flex-1 divide-y divide-slate-200 dark:divide-slate-800">
+                <div className="overflow-y-auto flex-1 divide-y divide-[#e4e7ec] dark:divide-[#2a2e35]">
                   {currentFiles.length === 0 ? (
-                    <div className="py-12 px-4 text-center text-sm text-slate-500 dark:text-slate-400">
-                      <FolderOpen className="w-8 h-8 mx-auto mb-2 opacity-40" />
+                    <div className="py-12 px-4 text-center text-sm text-neutral-500 dark:text-[#6b7280]">
+                      <FolderOpen className="w-6 h-6 mx-auto mb-2 opacity-50" />
                       <p>{t('files.noFiles')}</p>
                     </div>
                   ) : (
@@ -838,33 +1006,39 @@ export function FilesJudgeView() {
                             }
                           }}
                           className={cn(
-                            'w-full px-4 py-3.5 text-left transition-colors cursor-pointer flex items-start justify-between gap-3',
+                            'group w-full px-3.5 py-2.5 text-left transition-colors cursor-pointer flex items-center justify-between gap-2',
                             isSelected
-                              ? 'bg-indigo-500/10 dark:bg-indigo-500/15 border-l-4 border-indigo-500 pl-3'
-                              : 'hover:bg-indigo-50/50 dark:hover:bg-slate-800/60'
+                              ? 'bg-[#eef1f6] dark:bg-[#23272e] border-l-2 border-blue-600 dark:border-blue-500 pl-3'
+                              : 'hover:bg-[#f1f3f6] dark:hover:bg-[#1f232a]'
                           )}
                         >
-                          <div className="min-w-0 flex-1 space-y-1">
-                            <div className="flex items-center gap-2 flex-wrap">
+                          <div className="min-w-0 flex-1 space-y-0.5">
+                            <div className="flex items-center gap-1.5 flex-wrap">
                               <span
                                 className={cn(
-                                  'font-mono text-sm font-semibold truncate',
+                                  'font-mono text-sm truncate',
                                   isSelected
-                                    ? 'text-indigo-700 dark:text-indigo-300'
-                                    : 'text-slate-900 dark:text-slate-100'
+                                    ? 'font-semibold text-neutral-900 dark:text-[#eceef2]'
+                                    : 'text-neutral-800 dark:text-[#eceef2]'
                                 )}
                               >
                                 {file.name}
                               </span>
-                              {file.name === checker && <Badge tone="emerald">Checker</Badge>}
-                              {file.name === validator && <Badge tone="sky">Validator</Badge>}
-                              {file.name === interactor && <Badge tone="purple">Interactor</Badge>}
+                              {file.name === checker && (
+                                <Badge tone="emerald">{t('files.checker')}</Badge>
+                              )}
+                              {file.name === validator && (
+                                <Badge tone="sky">{t('files.validator')}</Badge>
+                              )}
+                              {file.name === interactor && (
+                                <Badge tone="amber">{t('files.interactor')}</Badge>
+                              )}
                             </div>
-                            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500 dark:text-slate-400 font-mono">
+                            <div className="flex items-center gap-2 text-xs text-neutral-500 dark:text-[#6b7280] font-mono tabular-nums">
                               <span>{formatBytes(file.length)}</span>
                               {(file.sourceType || file.resourceAdvancedProperties?.forTypes) && (
                                 <>
-                                  <span>•</span>
+                                  <span>·</span>
                                   <span className="truncate">
                                     {file.sourceType || file.resourceAdvancedProperties?.forTypes}
                                   </span>
@@ -880,9 +1054,9 @@ export function FilesJudgeView() {
                               void handleDownloadFile(file.name, fileCategory);
                             }}
                             title={t('common.download')}
-                            className="p-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-700 shrink-0 transition-colors"
+                            className="p-1.5 rounded-md text-neutral-400 hover:text-neutral-900 dark:hover:text-[#eceef2] hover:bg-white dark:hover:bg-[#16181c] shrink-0 opacity-70 group-hover:opacity-100 transition-colors"
                           >
-                            <Download className="w-4 h-4" />
+                            <Download className="w-3.5 h-3.5" />
                           </button>
                         </div>
                       );
@@ -891,29 +1065,30 @@ export function FilesJudgeView() {
                 </div>
               </div>
 
-              {/* Right Detail Pane: Large Readable Code Editor */}
-              <div className={cn(CARD_CLS, 'lg:col-span-7 xl:col-span-8 p-6')}>
+              {/* Right Editor Pane */}
+              <div className="flex-1 min-w-0 flex flex-col">
                 {selectedFile ? (
-                  <form onSubmit={handleSaveInlineFile} className="space-y-5">
-                    <div className="flex flex-wrap items-start justify-between gap-4 pb-4 border-b border-slate-200 dark:border-slate-800">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2.5 flex-wrap">
-                          <FileText className="w-5 h-5 text-indigo-500 shrink-0" />
-                          <h2 className="text-lg font-bold font-mono text-slate-900 dark:text-slate-100 truncate">
-                            {selectedFile.name}
-                          </h2>
-                          <Badge tone="indigo">{selectedFile.category}</Badge>
-                          {selectedFile.name === checker && <Badge tone="emerald">Checker</Badge>}
-                          {selectedFile.name === validator && <Badge tone="sky">Validator</Badge>}
-                          {selectedFile.name === interactor && (
-                            <Badge tone="purple">Interactor</Badge>
-                          )}
-                        </div>
+                  <form onSubmit={handleSaveInlineFile} className="flex flex-col flex-1">
+                    <div className="px-5 py-3 border-b border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#16181c] flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-sm font-semibold text-neutral-900 dark:text-[#eceef2] truncate">
+                          {selectedFile.name}
+                        </span>
+                        <Badge tone="neutral">{selectedFile.category}</Badge>
+                        {selectedFile.name === checker && (
+                          <Badge tone="emerald">{t('files.checker')}</Badge>
+                        )}
+                        {selectedFile.name === validator && (
+                          <Badge tone="sky">{t('files.validator')}</Badge>
+                        )}
+                        {selectedFile.name === interactor && (
+                          <Badge tone="amber">{t('files.interactor')}</Badge>
+                        )}
                         {selectedFileMeta && (
-                          <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 font-mono">
-                            {formatBytes(selectedFileMeta.length)} •{' '}
+                          <span className="text-xs font-mono tabular-nums text-neutral-500 dark:text-[#6b7280]">
+                            {formatBytes(selectedFileMeta.length)} ·{' '}
                             {formatTimestamp(selectedFileMeta.modificationTimeSeconds)}
-                          </p>
+                          </span>
                         )}
                       </div>
 
@@ -923,153 +1098,138 @@ export function FilesJudgeView() {
                           onClick={() =>
                             void handleDownloadFile(selectedFile.name, selectedFile.category)
                           }
-                          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                          className={BTN_OUTLINE}
                         >
-                          <Download className="w-4 h-4" />
+                          <Download className="w-3.5 h-3.5" />
                           <span>{t('common.download')}</span>
                         </button>
                         <button
                           type="submit"
-                          disabled={savingInline || loadingInline}
-                          className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                          disabled={savingInline || loadingInline || inlineLoadError}
+                          className={BTN_BLUE}
                         >
                           {savingInline ? (
-                            <Loader2 className="w-4 h-4 animate-spin" />
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
                           ) : (
-                            <Save className="w-4 h-4" />
+                            <Save className="w-3.5 h-3.5" />
                           )}
                           <span>{savingInline ? t('common.saving') : t('common.save')}</span>
                         </button>
                       </div>
                     </div>
 
-                    {/* Inline Metadata Controls */}
-                    {selectedFile.category === 'source' && (
-                      <div className="max-w-md">
-                        <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
-                          {t('files.sourceType')}
-                        </label>
-                        <input
-                          list="inline-source-types-datalist"
-                          value={inlineSourceType}
-                          onChange={(e) => setInlineSourceType(e.target.value)}
-                          placeholder="cpp.g++17"
-                          className={cn(INPUT_CLS, 'font-mono')}
-                        />
-                        <datalist id="inline-source-types-datalist">
-                          {COMMON_SOURCE_TYPES.map((st) => (
-                            <option key={st} value={st} />
-                          ))}
-                        </datalist>
-                      </div>
-                    )}
-
-                    {selectedFile.category === 'resource' && (
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/70">
-                        <div>
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
-                            {t('files.forTypes')}
+                    <div className="p-5 space-y-4 flex-1 flex flex-col">
+                      {selectedFile.category === 'source' && (
+                        <div className="max-w-sm">
+                          <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-1">
+                            {t('files.sourceType')}
                           </label>
                           <input
-                            type="text"
-                            value={inlineForTypes}
-                            onChange={(e) => setInlineForTypes(e.target.value)}
-                            placeholder="cpp.*"
+                            list="inline-source-types-datalist"
+                            value={inlineSourceType}
+                            onChange={(e) => setInlineSourceType(e.target.value)}
+                            placeholder="cpp.g++17"
                             className={cn(INPUT_CLS, 'font-mono')}
                           />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2">
-                            {t('files.stages')}
-                          </label>
-                          <div className="flex flex-wrap gap-3 pt-1">
-                            {['COMPILE', 'RUN'].map((st) => (
-                              <label
-                                key={st}
-                                className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200 cursor-pointer"
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={inlineStages.includes(st)}
-                                  onChange={() => toggleMulti(inlineStages, st, setInlineStages)}
-                                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
-                                />
-                                <span>{st}</span>
-                              </label>
+                          <datalist id="inline-source-types-datalist">
+                            {COMMON_SOURCE_TYPES.map((st) => (
+                              <option key={st} value={st} />
                             ))}
-                          </div>
+                          </datalist>
                         </div>
-                        <div>
-                          <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2">
-                            {t('files.assets')}
-                          </label>
-                          <div className="flex flex-wrap gap-3 pt-1">
-                            {['VALIDATOR', 'INTERACTOR', 'CHECKER', 'SOLUTION'].map((as) => (
-                              <label
-                                key={as}
-                                className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
-                              >
-                                <input
-                                  type="checkbox"
-                                  checked={inlineAssets.includes(as)}
-                                  onChange={() => toggleMulti(inlineAssets, as, setInlineAssets)}
-                                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
-                                />
-                                <span>{as}</span>
-                              </label>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    )}
+                      )}
 
-                    {loadingInline ? (
-                      <div className="py-20 flex flex-col items-center justify-center gap-3 text-center text-sm text-slate-500 dark:text-slate-400">
-                        <Loader2 className="w-7 h-7 animate-spin text-indigo-500" />
-                        <span>{t('common.fetching')}</span>
-                      </div>
-                    ) : (
-                      <CodeEditor
-                        value={inlineContent}
-                        onChange={setInlineContent}
-                        label={selectedFile.name}
-                        minHeight="440px"
-                        className="[&_textarea]:text-sm [&_textarea]:leading-6"
-                      />
-                    )}
+                      {selectedFile.category === 'resource' && (
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 p-3.5 rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#111316]">
+                          <div>
+                            <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-1">
+                              {t('files.forTypes')}
+                            </label>
+                            <input
+                              type="text"
+                              value={inlineForTypes}
+                              onChange={(e) => setInlineForTypes(e.target.value)}
+                              placeholder="cpp.*"
+                              className={cn(INPUT_CLS, 'font-mono')}
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-2">
+                              {t('files.stages')}
+                            </label>
+                            <div className="flex flex-wrap gap-3">
+                              {['COMPILE', 'RUN'].map((st) => (
+                                <label
+                                  key={st}
+                                  className="inline-flex items-center gap-1.5 text-sm text-neutral-700 dark:text-[#eceef2] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={inlineStages.includes(st)}
+                                    onChange={() =>
+                                      toggleMulti(inlineStages, st, setInlineStages)
+                                    }
+                                    className="h-4 w-4 rounded border-neutral-300 dark:border-[#3b414c] text-blue-600"
+                                  />
+                                  <span className="font-mono text-xs">{st}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-2">
+                              {t('files.assets')}
+                            </label>
+                            <div className="flex flex-wrap gap-2.5">
+                              {['VALIDATOR', 'INTERACTOR', 'CHECKER', 'SOLUTION'].map((as) => (
+                                <label
+                                  key={as}
+                                  className="inline-flex items-center gap-1.5 text-xs text-neutral-700 dark:text-[#eceef2] cursor-pointer"
+                                >
+                                  <input
+                                    type="checkbox"
+                                    checked={inlineAssets.includes(as)}
+                                    onChange={() =>
+                                      toggleMulti(inlineAssets, as, setInlineAssets)
+                                    }
+                                    className="h-4 w-4 rounded border-neutral-300 dark:border-[#3b414c] text-blue-600"
+                                  />
+                                  <span className="font-mono">{as}</span>
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                      {loadingInline ? (
+                        <div className="flex-1 py-20 flex flex-col items-center justify-center gap-2.5 text-center text-sm text-neutral-500 dark:text-[#9ca3af]">
+                          <Loader2 className="w-5 h-5 animate-spin text-blue-600 dark:text-blue-400" />
+                          <span>{t('common.fetching')}</span>
+                        </div>
+                      ) : (
+                        <CodeEditor
+                          value={inlineContent}
+                          onChange={setInlineContent}
+                          label={selectedFile.name}
+                          minHeight="440px"
+                          className="flex-1"
+                        />
+                      )}
+                    </div>
                   </form>
                 ) : (
-                  <div className="py-20 px-6 text-center space-y-4">
-                    <div className="w-14 h-14 mx-auto rounded-2xl bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex items-center justify-center text-slate-400 dark:text-slate-500">
-                      <FileCode2 className="w-7 h-7" />
-                    </div>
-                    <div className="space-y-1 max-w-md mx-auto">
-                      <h3 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  <div className="flex-1 py-20 px-6 flex flex-col items-center justify-center text-center gap-3">
+                    <FileCode2 className="w-8 h-8 text-neutral-300 dark:text-[#3b414c]" />
+                    <div className="space-y-1 max-w-sm">
+                      <div className="text-sm font-medium text-neutral-900 dark:text-[#eceef2]">
                         {t('files.editFile')}
-                      </h3>
-                      <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                      </div>
+                      <p className="text-xs text-neutral-500 dark:text-[#9ca3af] leading-relaxed">
                         {currentFiles.length > 0
-                          ? `${currentFiles.length} ${t('nav.files').toLowerCase()} — select a file on the left to inspect and edit its source code.`
+                          ? t('common.itemsCount', { count: currentFiles.length })
                           : t('files.noFiles')}
                       </p>
-                    </div>
-                    <div className="flex items-center justify-center gap-3 pt-2">
-                      <button
-                        type="button"
-                        onClick={() => openNewFileModal('create')}
-                        className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
-                      >
-                        <Plus className="w-4 h-4" />
-                        <span>{t('files.newFile')}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => openNewFileModal('upload')}
-                        className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
-                      >
-                        <Upload className="w-4 h-4 text-emerald-500" />
-                        <span>{t('files.uploadFile')}</span>
-                      </button>
                     </div>
                   </div>
                 )}
@@ -1079,46 +1239,41 @@ export function FilesJudgeView() {
 
           {/* CHECKER TAB */}
           {subTab === 'checker' && (
-            <div className={cn(CARD_CLS, 'p-6 space-y-6')}>
-              <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+            <div className={cn(PANEL_CLS, 'divide-y divide-[#e4e7ec] dark:divide-[#2a2e35]')}>
+              <div className="p-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
                     {t('files.currentChecker')}
-                  </h2>
-                  <div className="font-mono text-base font-bold text-emerald-600 dark:text-emerald-400 mt-1">
+                  </div>
+                  <div className="font-mono text-base font-semibold text-emerald-700 dark:text-emerald-400 mt-0.5">
                     {checker || t('common.none')}
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
                   <input
                     type="text"
                     value={checkerInput}
-                    onChange={(e) => setCheckerInput(e.target.value)}
-                    placeholder="std::ncmp.cpp or check.cpp"
-                    className={cn(INPUT_CLS, 'w-72 font-mono')}
+                    onChange={(e) => { judgeDirtyRef.current.add('checker'); setCheckerInput(e.target.value); }}
+                    placeholder="std::ncmp.cpp / check.cpp"
+                    className={cn(INPUT_CLS, 'w-64 font-mono')}
                   />
                   <button
                     type="button"
                     disabled={settingJudge || !checkerInput.trim()}
                     onClick={() => void handleSetChecker()}
-                    className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                    className={BTN_BLUE}
                   >
-                    {settingJudge ? (
-                      <Loader2 className="w-4 h-4 animate-spin" />
-                    ) : (
-                      <Wrench className="w-4 h-4" />
-                    )}
+                    {settingJudge && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
                     <span>{t('files.setChecker')}</span>
                   </button>
                 </div>
               </div>
 
-              {/* Uploaded source files as custom checkers */}
               {filesData.sourceFiles.length > 0 && (
-                <div className="space-y-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <div className="p-5 space-y-2.5">
+                  <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
                     {t('files.customCheckers')}
-                  </h3>
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {filesData.sourceFiles.map((f) => (
                       <button
@@ -1127,10 +1282,10 @@ export function FilesJudgeView() {
                         disabled={settingJudge}
                         onClick={() => void handleSetChecker(f.name)}
                         className={cn(
-                          'px-3.5 py-2 text-sm font-mono rounded-xl border transition-colors',
+                          'px-3 py-1.5 text-sm font-mono rounded-md border transition-colors',
                           checker === f.name
-                            ? 'border-emerald-500 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 font-bold'
-                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            ? 'border-emerald-600/60 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300 font-semibold'
+                            : 'border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#111316] text-neutral-700 dark:text-[#eceef2] hover:bg-[#f1f3f6] dark:hover:bg-[#23272e]'
                         )}
                       >
                         {f.name}
@@ -1140,12 +1295,11 @@ export function FilesJudgeView() {
                 </div>
               )}
 
-              {/* Standard testlib checkers */}
-              <div className="space-y-3">
-                <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+              <div className="p-5 space-y-3">
+                <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
                   {t('files.standardCheckers')}
-                </h3>
-                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
                   {STANDARD_CHECKERS.map((sc) => {
                     const active = checker === sc.id;
                     return (
@@ -1155,19 +1309,19 @@ export function FilesJudgeView() {
                         disabled={settingJudge}
                         onClick={() => void handleSetChecker(sc.id)}
                         className={cn(
-                          'p-4 rounded-xl border text-left transition-colors',
+                          'p-3.5 rounded-md border text-left transition-colors',
                           active
-                            ? 'border-emerald-500 bg-emerald-500/10 dark:bg-emerald-500/15'
-                            : 'border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-950/60 hover:border-indigo-400 dark:hover:border-indigo-500/70'
+                            ? 'border-emerald-600/60 bg-emerald-500/10'
+                            : 'border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#16181c] hover:bg-[#f1f3f6] dark:hover:bg-[#23272e]'
                         )}
                       >
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-mono text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                          <span className="font-mono text-sm font-semibold text-neutral-900 dark:text-[#eceef2]">
                             {sc.label}
                           </span>
-                          {active && <Badge tone="emerald">Active</Badge>}
+                          {active && <Badge tone="emerald">{t('common.enabled')}</Badge>}
                         </div>
-                        <div className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                        <div className="text-xs text-neutral-600 dark:text-[#9ca3af] mt-1 leading-relaxed">
                           {sc.desc}
                         </div>
                       </button>
@@ -1180,65 +1334,64 @@ export function FilesJudgeView() {
 
           {/* VALIDATOR & VALIDATOR TESTS TAB */}
           {subTab === 'validator' && (
-            <div className="space-y-6">
-              <div className={cn(CARD_CLS, 'p-6 space-y-4')}>
-                <div className="flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
-                      {t('files.currentValidator')}
-                    </h2>
-                    <div className="font-mono text-base font-bold text-sky-600 dark:text-sky-400 mt-1">
-                      {validator || t('common.none')}
-                    </div>
+            <div className="space-y-5">
+              <div className={cn(PANEL_CLS, 'p-5 flex flex-wrap items-center justify-between gap-4')}>
+                <div>
+                  <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
+                    {t('files.currentValidator')}
                   </div>
-                  <div className="flex items-center gap-2.5 flex-wrap">
-                    <select
-                      value={validatorInput}
-                      onChange={(e) => setValidatorInput(e.target.value)}
-                      className={cn(INPUT_CLS, 'w-56 font-mono')}
-                    >
-                      <option value="">— select source file —</option>
-                      {filesData.sourceFiles.map((f) => (
-                        <option key={f.name} value={f.name}>
-                          {f.name}
-                        </option>
-                      ))}
-                    </select>
-                    <input
-                      type="text"
-                      value={validatorInput}
-                      onChange={(e) => setValidatorInput(e.target.value)}
-                      placeholder="val.cpp"
-                      className={cn(INPUT_CLS, 'w-48 font-mono')}
-                    />
-                    <button
-                      type="button"
-                      disabled={settingJudge || !validatorInput.trim()}
-                      onClick={() => void handleSetValidator()}
-                      className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
-                    >
-                      <span>{t('files.setValidator')}</span>
-                    </button>
+                  <div className="font-mono text-base font-semibold text-neutral-900 dark:text-[#eceef2] mt-0.5">
+                    {validator || t('common.none')}
                   </div>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <select
+                    value={validatorInput}
+                    onChange={(e) => { judgeDirtyRef.current.add('validator'); setValidatorInput(e.target.value); }}
+                    className={cn(INPUT_CLS, 'w-52 font-mono')}
+                  >
+                    <option value="">{t('files.sourceFiles')}</option>
+                    {filesData.sourceFiles.map((f) => (
+                      <option key={f.name} value={f.name}>
+                        {f.name}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={validatorInput}
+                    onChange={(e) => { judgeDirtyRef.current.add('validator'); setValidatorInput(e.target.value); }}
+                    placeholder="val.cpp"
+                    className={cn(INPUT_CLS, 'w-44 font-mono')}
+                  />
+                  <button
+                    type="button"
+                    disabled={settingJudge || !validatorInput.trim()}
+                    onClick={() => void handleSetValidator()}
+                    className={BTN_BLUE}
+                  >
+                    <span>{t('files.setValidator')}</span>
+                  </button>
                 </div>
               </div>
 
               {/* Validator Tests Table */}
-              <div className={cn(CARD_CLS, 'overflow-hidden')}>
-                <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <Shield className="w-5 h-5 text-sky-500" />
-                    <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              <div className={cn(PANEL_CLS, 'overflow-hidden')}>
+                <div className="px-5 py-3 border-b border-[#e4e7ec] dark:border-[#2a2e35] flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2">
+                    <h2 className="text-sm font-semibold text-neutral-900 dark:text-[#eceef2]">
                       {t('files.validatorTests')}
                     </h2>
-                    <Badge tone="neutral">{validatorTests.length}</Badge>
+                    <span className="text-xs font-mono tabular-nums text-neutral-500 dark:text-[#9ca3af]">
+                      {validatorTests.length}
+                    </span>
                   </div>
                   <button
                     type="button"
                     onClick={openAddValidatorTest}
-                    className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
+                    className={BTN_PRIMARY}
                   >
-                    <Plus className="w-4 h-4" />
+                    <Plus className="w-3.5 h-3.5" />
                     <span>{t('files.addValidatorTest')}</span>
                   </button>
                 </div>
@@ -1246,22 +1399,22 @@ export function FilesJudgeView() {
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
-                        <th className="py-3.5 px-4">#</th>
-                        <th className="py-3.5 px-4">{t('files.verdict')}</th>
-                        <th className="py-3.5 px-4">
+                      <tr className="border-b border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#16181c] text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
+                        <th className="py-2.5 px-4">#</th>
+                        <th className="py-2.5 px-4">{t('files.verdict')}</th>
+                        <th className="py-2.5 px-4">
                           {t('tests.testset')} / {t('tests.group')}
                         </th>
-                        <th className="py-3.5 px-4">{t('files.testInput')}</th>
-                        <th className="py-3.5 px-4 text-right">{t('common.actions')}</th>
+                        <th className="py-2.5 px-4">{t('files.testInput')}</th>
+                        <th className="py-2.5 px-4 text-right">{t('common.actions')}</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    <tbody className="divide-y divide-[#e4e7ec] dark:divide-[#2a2e35]">
                       {validatorTests.length === 0 ? (
                         <tr>
                           <td
                             colSpan={5}
-                            className="py-12 text-center text-sm text-slate-500 dark:text-slate-400"
+                            className="py-12 text-center text-sm text-neutral-500 dark:text-[#6b7280]"
                           >
                             {t('common.empty')}
                           </td>
@@ -1272,25 +1425,25 @@ export function FilesJudgeView() {
                           return (
                             <tr
                               key={vt.index}
-                              className="hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 transition-colors"
+                              className="hover:bg-[#f8f9fb] dark:hover:bg-[#23272e] transition-colors"
                             >
-                              <td className="py-3.5 px-4 font-mono font-bold text-slate-900 dark:text-slate-100">
+                              <td className="py-2.5 px-4 font-mono tabular-nums font-medium text-neutral-900 dark:text-[#eceef2]">
                                 #{vt.index}
                               </td>
-                              <td className="py-3.5 px-4">
+                              <td className="py-2.5 px-4">
                                 <Badge tone={v === 'VALID' ? 'emerald' : 'rose'}>{v}</Badge>
                               </td>
-                              <td className="py-3.5 px-4 font-mono text-slate-600 dark:text-slate-300">
+                              <td className="py-2.5 px-4 font-mono text-xs text-neutral-600 dark:text-[#9ca3af]">
                                 {vt.testset || '—'} / {vt.group || '—'}
                               </td>
-                              <td className="py-3.5 px-4 font-mono text-sm text-slate-700 dark:text-slate-300 max-w-md truncate">
+                              <td className="py-2.5 px-4 font-mono text-sm text-neutral-700 dark:text-[#eceef2] max-w-md truncate">
                                 {(vt.input || '').replace(/\n/g, ' ↵ ').slice(0, 120)}
                               </td>
-                              <td className="py-3.5 px-4 text-right">
+                              <td className="py-2.5 px-4 text-right">
                                 <button
                                   type="button"
                                   onClick={() => openEditValidatorTest(vt)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                  className={BTN_GHOST}
                                 >
                                   <Edit3 className="w-3.5 h-3.5" />
                                   <span>{t('common.edit')}</span>
@@ -1309,23 +1462,23 @@ export function FilesJudgeView() {
 
           {/* INTERACTOR TAB */}
           {subTab === 'interactor' && (
-            <div className={cn(CARD_CLS, 'p-6 space-y-6')}>
-              <div className="flex flex-wrap items-center justify-between gap-4 pb-5 border-b border-slate-200 dark:border-slate-800">
+            <div className={cn(PANEL_CLS, 'divide-y divide-[#e4e7ec] dark:divide-[#2a2e35]')}>
+              <div className="p-5 flex flex-wrap items-center justify-between gap-4">
                 <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                  <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
                     {t('files.currentInteractor')}
-                  </h2>
-                  <div className="font-mono text-base font-bold text-purple-600 dark:text-purple-400 mt-1">
+                  </div>
+                  <div className="font-mono text-base font-semibold text-neutral-900 dark:text-[#eceef2] mt-0.5">
                     {interactor || t('common.none')}
                   </div>
                 </div>
-                <div className="flex items-center gap-2.5 flex-wrap">
+                <div className="flex items-center gap-2 flex-wrap">
                   <select
                     value={interactorInput}
-                    onChange={(e) => setInteractorInput(e.target.value)}
-                    className={cn(INPUT_CLS, 'w-56 font-mono')}
+                    onChange={(e) => { judgeDirtyRef.current.add('interactor'); setInteractorInput(e.target.value); }}
+                    className={cn(INPUT_CLS, 'w-52 font-mono')}
                   >
-                    <option value="">— select source file —</option>
+                    <option value="">{t('files.sourceFiles')}</option>
                     {filesData.sourceFiles.map((f) => (
                       <option key={f.name} value={f.name}>
                         {f.name}
@@ -1335,15 +1488,15 @@ export function FilesJudgeView() {
                   <input
                     type="text"
                     value={interactorInput}
-                    onChange={(e) => setInteractorInput(e.target.value)}
+                    onChange={(e) => { judgeDirtyRef.current.add('interactor'); setInteractorInput(e.target.value); }}
                     placeholder="interactor.cpp"
-                    className={cn(INPUT_CLS, 'w-52 font-mono')}
+                    className={cn(INPUT_CLS, 'w-48 font-mono')}
                   />
                   <button
                     type="button"
                     disabled={settingJudge || !interactorInput.trim()}
                     onClick={() => void handleSetInteractor()}
-                    className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                    className={BTN_BLUE}
                   >
                     <span>{t('files.setInteractor')}</span>
                   </button>
@@ -1351,10 +1504,10 @@ export function FilesJudgeView() {
               </div>
 
               {filesData.sourceFiles.length > 0 && (
-                <div className="space-y-3">
-                  <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                <div className="p-5 space-y-2.5">
+                  <div className="text-xs font-medium text-neutral-500 dark:text-[#9ca3af]">
                     {t('files.sourceFiles')}
-                  </h3>
+                  </div>
                   <div className="flex flex-wrap gap-2">
                     {filesData.sourceFiles.map((f) => (
                       <button
@@ -1363,10 +1516,10 @@ export function FilesJudgeView() {
                         disabled={settingJudge}
                         onClick={() => void handleSetInteractor(f.name)}
                         className={cn(
-                          'px-3.5 py-2 text-sm font-mono rounded-xl border transition-colors',
+                          'px-3 py-1.5 text-sm font-mono rounded-md border transition-colors',
                           interactor === f.name
-                            ? 'border-purple-500 bg-purple-500/15 text-purple-700 dark:text-purple-300 font-bold'
-                            : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
+                            ? 'border-blue-600/60 bg-blue-500/10 text-blue-700 dark:text-blue-300 font-semibold'
+                            : 'border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#111316] text-neutral-700 dark:text-[#eceef2] hover:bg-[#f1f3f6] dark:hover:bg-[#23272e]'
                         )}
                       >
                         {f.name}
@@ -1383,15 +1536,15 @@ export function FilesJudgeView() {
       {/* Create / Upload File Modal */}
       <Modal
         open={fileModalOpen}
-        onClose={() => setFileModalOpen(false)}
+        onClose={() => { if (!savingFile) { fileModalSeqRef.current++; setFileModalOpen(false); } }}
         title={fileModalMode === 'upload' ? t('files.uploadFile') : t('files.newFile')}
         size="lg"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setFileModalOpen(false)}
-              className="h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              onClick={() => { if (!savingFile) { fileModalSeqRef.current++; setFileModalOpen(false); } }}
+              className={BTN_OUTLINE}
             >
               {t('common.cancel')}
             </button>
@@ -1399,22 +1552,22 @@ export function FilesJudgeView() {
               type="submit"
               form="file-save-form"
               disabled={savingFile}
-              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+              className={BTN_BLUE}
             >
               {savingFile ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Save className="w-4 h-4" />
+                <Save className="w-3.5 h-3.5" />
               )}
               <span>{t('common.save')}</span>
             </button>
           </>
         }
       >
-        <form id="file-save-form" onSubmit={handleCreateOrUploadFile} className="space-y-5">
+        <form id="file-save-form" onSubmit={handleCreateOrUploadFile} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('files.fileType')}
               </label>
               <select
@@ -1428,7 +1581,7 @@ export function FilesJudgeView() {
               </select>
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('files.filename')}
               </label>
               <input
@@ -1441,7 +1594,7 @@ export function FilesJudgeView() {
             </div>
             {editFileType === 'source' && (
               <div>
-                <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+                <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                   {t('files.sourceType')}
                 </label>
                 <input
@@ -1461,9 +1614,9 @@ export function FilesJudgeView() {
           </div>
 
           {editFileType === 'resource' && (
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-950/70">
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 p-3.5 rounded-md border border-[#e4e7ec] dark:border-[#2a2e35] bg-[#f8f9fb] dark:bg-[#111316]">
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-1">
                   {t('files.forTypes')}
                 </label>
                 <input
@@ -1475,43 +1628,43 @@ export function FilesJudgeView() {
                 />
               </div>
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2">
+                <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-2">
                   {t('files.stages')}
                 </label>
-                <div className="flex gap-3 pt-1">
+                <div className="flex gap-3">
                   {['COMPILE', 'RUN'].map((st) => (
                     <label
                       key={st}
-                      className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 text-sm text-neutral-700 dark:text-[#eceef2] cursor-pointer"
                     >
                       <input
                         type="checkbox"
                         checked={editStages.includes(st)}
                         onChange={() => toggleMulti(editStages, st, setEditStages)}
-                        className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                        className="h-4 w-4 rounded border-neutral-300 dark:border-[#3b414c] text-blue-600"
                       />
-                      <span>{st}</span>
+                      <span className="font-mono text-xs">{st}</span>
                     </label>
                   ))}
                 </div>
               </div>
               <div>
-                <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-2">
+                <label className="block text-xs font-medium text-neutral-600 dark:text-[#9ca3af] mb-2">
                   {t('files.assets')}
                 </label>
-                <div className="flex flex-wrap gap-2.5 pt-1">
+                <div className="flex flex-wrap gap-2.5">
                   {['VALIDATOR', 'INTERACTOR', 'CHECKER', 'SOLUTION'].map((as) => (
                     <label
                       key={as}
-                      className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 cursor-pointer"
+                      className="inline-flex items-center gap-1.5 text-xs text-neutral-700 dark:text-[#eceef2] cursor-pointer"
                     >
                       <input
                         type="checkbox"
                         checked={editAssets.includes(as)}
                         onChange={() => toggleMulti(editAssets, as, setEditAssets)}
-                        className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                        className="h-4 w-4 rounded border-neutral-300 dark:border-[#3b414c] text-blue-600"
                       />
-                      <span>{as}</span>
+                      <span className="font-mono">{as}</span>
                     </label>
                   ))}
                 </div>
@@ -1520,8 +1673,8 @@ export function FilesJudgeView() {
           )}
 
           {fileModalMode === 'upload' ? (
-            <div className="p-8 rounded-xl border-2 border-dashed border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 text-center space-y-3">
-              <Upload className="w-8 h-8 text-indigo-500 mx-auto" />
+            <div className="p-8 rounded-md border border-dashed border-[#d6dae2] dark:border-[#3b414c] bg-[#f8f9fb] dark:bg-[#111316] text-center space-y-3">
+              <Upload className="w-6 h-6 text-neutral-400 dark:text-[#6b7280] mx-auto" />
               <div>
                 <input
                   type="file"
@@ -1530,11 +1683,11 @@ export function FilesJudgeView() {
                     setUploadBinaryFile(f);
                     if (f && !editFileName) setEditFileName(f.name);
                   }}
-                  className="text-sm text-slate-700 dark:text-slate-200 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-sm file:font-semibold file:bg-indigo-600 file:text-white hover:file:bg-indigo-500"
+                  className="text-sm text-neutral-700 dark:text-[#eceef2] file:mr-3 file:py-1.5 file:px-3 file:rounded-md file:border file:border-[#e4e7ec] dark:file:border-[#2a2e35] file:text-sm file:font-medium file:bg-white dark:file:bg-[#1c1f24] file:text-neutral-800 dark:file:text-[#eceef2] hover:file:bg-[#f1f3f6] dark:hover:file:bg-[#23272e]"
                 />
               </div>
               {uploadBinaryFile && (
-                <div className="text-sm font-mono font-medium text-emerald-600 dark:text-emerald-400">
+                <div className="text-xs font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
                   {uploadBinaryFile.name} ({formatBytes(uploadBinaryFile.size)})
                 </div>
               )}
@@ -1545,7 +1698,6 @@ export function FilesJudgeView() {
               onChange={setEditFileContent}
               label={editFileName || t('files.content')}
               minHeight="340px"
-              className="[&_textarea]:text-sm [&_textarea]:leading-6"
             />
           )}
         </form>
@@ -1554,7 +1706,7 @@ export function FilesJudgeView() {
       {/* Validator Test Modal */}
       <Modal
         open={valTestModalOpen}
-        onClose={() => setValTestModalOpen(false)}
+        onClose={() => { if (!savingValTest) { validatorModalSeqRef.current++; setValTestModalOpen(false); } }}
         title={t('files.editValidatorTest')}
         size="lg"
         footer={
@@ -1562,7 +1714,7 @@ export function FilesJudgeView() {
             <button
               type="button"
               onClick={() => setValTestModalOpen(false)}
-              className="h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className={BTN_OUTLINE}
             >
               {t('common.cancel')}
             </button>
@@ -1570,22 +1722,22 @@ export function FilesJudgeView() {
               type="submit"
               form="val-test-form"
               disabled={savingValTest}
-              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+              className={BTN_BLUE}
             >
               {savingValTest ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
-                <Save className="w-4 h-4" />
+                <Save className="w-3.5 h-3.5" />
               )}
               <span>{savingValTest ? t('common.saving') : t('common.save')}</span>
             </button>
           </>
         }
       >
-        <form id="val-test-form" onSubmit={handleSaveValidatorTest} className="space-y-5">
+        <form id="val-test-form" onSubmit={handleSaveValidatorTest} className="space-y-4">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('tests.testIndex')}
               </label>
               <input
@@ -1593,11 +1745,11 @@ export function FilesJudgeView() {
                 min={1}
                 value={valTestIndex}
                 onChange={(e) => setValTestIndex(Number(e.target.value))}
-                className={cn(INPUT_CLS, 'font-mono')}
+                className={cn(INPUT_CLS, 'font-mono tabular-nums')}
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('files.verdict')}
               </label>
               <select
@@ -1610,7 +1762,7 @@ export function FilesJudgeView() {
               </select>
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('tests.testset')}
               </label>
               <input
@@ -1622,7 +1774,7 @@ export function FilesJudgeView() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-[#eceef2] mb-1.5">
                 {t('tests.group')}
               </label>
               <input
@@ -1640,7 +1792,6 @@ export function FilesJudgeView() {
             onChange={setValTestInput}
             label={t('files.testInput')}
             minHeight="240px"
-            className="[&_textarea]:text-sm [&_textarea]:leading-6"
           />
         </form>
       </Modal>

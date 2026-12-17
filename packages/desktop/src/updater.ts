@@ -1,9 +1,13 @@
 import { spawn, type SpawnOptions } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { sanitizeResourceFilename } from './channels.js';
+import { resolveLocalPath } from './security.js';
 import type {
   AppUpdateState,
   DesktopUpdaterApi,
@@ -11,11 +15,17 @@ import type {
 } from './types.js';
 
 export const DEFAULT_GITHUB_REPO = 'DangMinhSang/pyp';
+const DEFAULT_CHECK_TIMEOUT_MS = 30_000;
+const DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS = 30_000;
+const MAX_REDIRECT_HOPS = 5;
+const MAX_DOWNLOAD_BYTES = 1024 * 1024 * 1024;
+const MAX_METADATA_BYTES = 2 * 1024 * 1024;
 
 export interface GitHubReleaseAsset {
   name: string;
   browser_download_url: string;
   size: number;
+  digest?: string;
 }
 
 export interface GitHubReleaseResponse {
@@ -37,6 +47,9 @@ export interface AppUpdaterOptions {
   portableExecutableFile?: string;
   downloadDir?: string;
   progressThrottleMs?: number;
+  checkTimeoutMs?: number;
+  downloadIdleTimeoutMs?: number;
+  downloadTimeoutMs?: number;
   /** Allow non-GitHub http://localhost URLs during unit tests */
   allowInsecureTestUrls?: boolean;
   fetchImpl?: typeof globalThis.fetch;
@@ -44,7 +57,11 @@ export interface AppUpdaterOptions {
     command: string,
     args: readonly string[],
     options: SpawnOptions,
-  ) => { unref?: () => void };
+  ) => {
+    unref?: () => void;
+    once?: (event: string, listener: (...args: any[]) => void) => unknown;
+    removeListener?: (event: string, listener: (...args: any[]) => void) => unknown;
+  };
   onStateChange?: (state: AppUpdateState) => void;
   onQuit?: () => void;
   revealInFolder?: (filePath: string) => void | Promise<void>;
@@ -174,15 +191,17 @@ export function validateUpdateDownloadUrl(
     throw new Error(`Invalid update download URL: ${rawUrl}`);
   }
 
+  if (parsed.username || parsed.password) {
+    throw new Error('Update URLs must not contain credentials');
+  }
   if (allowInsecureTestUrls) {
     const isLocal =
       parsed.hostname === '127.0.0.1' ||
       parsed.hostname === 'localhost' ||
-      parsed.hostname === '::1';
-    if ((parsed.protocol === 'http:' && isLocal) || parsed.protocol === 'https:') {
+      parsed.hostname === '[::1]';
+    if (isLocal && ['http:', 'https:'].includes(parsed.protocol)) {
       return parsed.toString();
     }
-    throw new Error(`Blocked untrusted test update URL: ${rawUrl}`);
   }
 
   if (parsed.protocol !== 'https:') {
@@ -193,59 +212,155 @@ export function validateUpdateDownloadUrl(
   const isTrustedGithubHost =
     host === 'github.com' ||
     host === 'api.github.com' ||
-    host.endsWith('.github.com') ||
-    host.endsWith('.githubusercontent.com');
+    host === 'objects.githubusercontent.com' ||
+    host === 'release-assets.githubusercontent.com' ||
+    host === 'github-releases.githubusercontent.com';
 
   if (!isTrustedGithubHost) {
     throw new Error(`Blocked untrusted update download host "${parsed.hostname}"`);
   }
+  if (parsed.port && parsed.port !== '443') throw new Error('Blocked untrusted update URL port');
 
   return parsed.toString();
 }
 
-function escapeCmdValue(value: string): string {
-  // Replace `%` with `%%` so cmd.exe doesn't expand unintended env vars inside paths
-  return value.replace(/%/g, '%%').replace(/"/g, '');
+function escapePowerShellSingleQuoted(value: string): string {
+  return value.replace(/['\u2018\u2019\u201a\u201b]/g, (quote) => quote.repeat(2));
 }
 
 /**
- * Builds the Windows `.cmd` self-replace updater script for Portable `.exe` builds.
+ * Builds a UTF-8 safe Windows PowerShell self-replace updater script for Portable `.exe`
+ * builds. Safely handles Vietnamese/Unicode paths, `&`/`^`/`%`/spaces, waits for the
+ * inner Electron PID to exit, retries `Move-Item` with backoff (30×500ms) while the outer
+ * NSIS portable stub releases its lock on `PORTABLE_EXECUTABLE_FILE`, rolls back `.bak`
+ * on failure, relaunches the updated `.exe`, and deletes itself.
  */
 export function buildPortableUpdateScript(params: {
   pid: number;
   targetExe: string;
   downloadedExe: string;
+  expectedDigest?: string;
 }): string {
-  const target = escapeCmdValue(path.resolve(params.targetExe));
-  const downloaded = escapeCmdValue(path.resolve(params.downloadedExe));
-  const backup = escapeCmdValue(`${path.resolve(params.targetExe)}.bak`);
+  if (!Number.isInteger(params.pid) || params.pid <= 0) throw new Error('Invalid updater process ID');
+  const { expectedDigest } = params;
+  if (expectedDigest !== undefined && !/^[a-f\d]{64}$/i.test(expectedDigest)) {
+    throw new Error('Invalid portable update digest');
+  }
+  const oldPid = params.pid;
+  const targetPath = resolveLocalPath(params.targetExe);
+  const downloadedPath = resolveLocalPath(params.downloadedExe);
+  if (targetPath.toLowerCase() === downloadedPath.toLowerCase()) {
+    throw new Error('Portable update source must differ from target executable');
+  }
+  const target = escapePowerShellSingleQuoted(targetPath);
+  const downloaded = escapePowerShellSingleQuoted(downloadedPath);
 
   return [
-    '@echo off',
-    'setlocal enableextensions',
-    `set "OLD_PID=${params.pid}"`,
-    `set "TARGET=${target}"`,
-    `set "NEW_EXE=${downloaded}"`,
-    `set "BACKUP=${backup}"`,
-    ':wait_loop',
-    'tasklist /FI "PID eq %OLD_PID%" 2>NUL | find /I "%OLD_PID%" >NUL',
-    'if not errorlevel 1 (',
-    '  timeout /t 1 /nobreak >NUL',
-    '  goto wait_loop',
-    ')',
-    'timeout /t 1 /nobreak >NUL',
-    'if exist "%BACKUP%" del /f /q "%BACKUP%" >NUL 2>&1',
-    'if exist "%TARGET%" move /y "%TARGET%" "%BACKUP%" >NUL 2>&1',
-    'move /y "%NEW_EXE%" "%TARGET%" >NUL 2>&1',
-    'if errorlevel 1 (',
-    '  if exist "%BACKUP%" move /y "%BACKUP%" "%TARGET%" >NUL 2>&1',
-    '  goto cleanup',
-    ')',
-    'start "" "%TARGET%"',
-    ':cleanup',
-    '(goto) 2>nul & del "%~f0"',
+    "$ErrorActionPreference = 'Stop'",
+    `$OldPid = ${oldPid}`,
+    `$Target = '${target}'`,
+    `$NewExe = '${downloaded}'`,
+    "$Suffix = [Guid]::NewGuid().ToString('N')",
+    "$Backup = $Target + '.pyp-backup-' + $Suffix",
+    "$Staged = $Target + '.pyp-update-' + $Suffix",
+    "$LockPath = $Target + '.pyp-update.lock'",
+    '$LockStream = $null',
+    '$Replaced = $false',
+    '$Launched = $false',
+    '$ScriptPath = $MyInvocation.MyCommand.Path',
+    'function Invoke-WithRetry([scriptblock]$Action) {',
+    '  for ($Attempt = 0; $Attempt -lt 30; $Attempt++) {',
+    '    try { return (& $Action) } catch {',
+    '      if ($Attempt -eq 29) { throw }',
+    '      Start-Sleep -Milliseconds 500',
+    '    }',
+    '  }',
+    '}',
+    '',
+    'try {',
+    '  $LockStream = Invoke-WithRetry {',
+    '    [System.IO.File]::Open($LockPath, [System.IO.FileMode]::OpenOrCreate, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)',
+    '  }',
+    '  for ($i = 0; $i -lt 120; $i++) {',
+    '    if (-not (Get-Process -Id $OldPid -ErrorAction SilentlyContinue)) { break }',
+    '    Start-Sleep -Milliseconds 500',
+    '  }',
+    "  if (Get-Process -Id $OldPid -ErrorAction SilentlyContinue) { throw 'PYP process did not exit; update cancelled' }",
+    '',
+    '  Invoke-WithRetry { Copy-Item -LiteralPath $NewExe -Destination $Staged -Force }',
+    '  if ((Get-Item -LiteralPath $Staged).Length -ne (Get-Item -LiteralPath $NewExe).Length) {',
+    "    throw 'Staged update size mismatch'",
+    '  }',
+    ...(expectedDigest === undefined ? [] : [
+      `  if ((Get-FileHash -LiteralPath $Staged -Algorithm SHA256).Hash -ne '${expectedDigest}') {`,
+      "    throw 'Staged update checksum mismatch'",
+      '  }',
+    ]),
+    '  Invoke-WithRetry {',
+    '    if (Test-Path -LiteralPath $Target) {',
+    '      [System.IO.File]::Replace($Staged, $Target, $Backup)',
+    '    } else {',
+    '      [System.IO.File]::Move($Staged, $Target)',
+    '    }',
+    '  }',
+    '  $Replaced = $true',
+    '  Start-Process -FilePath $Target -WorkingDirectory ([System.IO.Path]::GetDirectoryName($Target)) -ErrorAction Stop',
+    '  $Launched = $true',
+    '} catch {',
+    '  $Failure = $_',
+    '  if ($Replaced -and (Test-Path -LiteralPath $Backup)) {',
+    '    Invoke-WithRetry {',
+    '      if (Test-Path -LiteralPath $Target) {',
+    '        [System.IO.File]::Replace($Backup, $Target, [NullString]::Value)',
+    '      } else {',
+    '        [System.IO.File]::Move($Backup, $Target)',
+    '      }',
+    '    }',
+    '  }',
+    '  throw $Failure',
+    '} finally {',
+    '  Remove-Item -LiteralPath $Staged -Force -ErrorAction SilentlyContinue',
+    '  if ($Launched) { Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue }',
+    '  if ($LockStream) {',
+    '    $LockStream.Dispose()',
+    '    Remove-Item -LiteralPath $LockPath -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '  if ($ScriptPath -and (Test-Path -LiteralPath $ScriptPath)) {',
+    '    Remove-Item -LiteralPath $ScriptPath -Force -ErrorAction SilentlyContinue',
+    '  }',
+    '}',
     '',
   ].join('\r\n');
+}
+
+function withAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new Error('Update request aborted'));
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
+    promise.then(resolve, reject).finally(() => signal.removeEventListener('abort', onAbort));
+  });
+}
+
+function isRedirectStatus(status: number): boolean {
+  return status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+}
+
+async function waitForStreamClose(stream: fs.WriteStream, timeoutMs = 3000): Promise<void> {
+  if (stream.closed || stream.destroyed) {
+    if (stream.closed) return;
+  }
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      stream.removeListener('close', onClose);
+      resolve();
+    }, timeoutMs);
+    const onClose = () => {
+      clearTimeout(timer);
+      resolve();
+    };
+    stream.once('close', onClose);
+  });
 }
 
 /**
@@ -261,6 +376,9 @@ export class AppUpdater implements DesktopUpdaterApi {
   private readonly portableExecutableFile?: string;
   private readonly downloadDir: string;
   private readonly progressThrottleMs: number;
+  private readonly checkTimeoutMs: number;
+  private readonly downloadIdleTimeoutMs: number;
+  private readonly downloadTimeoutMs: number;
   private readonly allowInsecureTestUrls: boolean;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly spawnImpl: NonNullable<AppUpdaterOptions['spawnImpl']>;
@@ -273,6 +391,9 @@ export class AppUpdater implements DesktopUpdaterApi {
 
   private activeCheckPromise: Promise<AppUpdateState> | null = null;
   private activeDownloadPromise: Promise<AppUpdateState> | null = null;
+  private activeInstallPromise: Promise<InstallUpdateResult> | null = null;
+  private assetDigest?: string;
+  private downloadedFile?: { path: string; size: number; digest: string };
 
   constructor(options: AppUpdaterOptions) {
     this.repo = options.repo || DEFAULT_GITHUB_REPO;
@@ -284,6 +405,9 @@ export class AppUpdater implements DesktopUpdaterApi {
     this.isPortable = options.isPortable ?? Boolean(this.portableExecutableFile);
     this.downloadDir = options.downloadDir || path.join(os.tmpdir(), 'pyp-updates');
     this.progressThrottleMs = options.progressThrottleMs ?? 150;
+    this.checkTimeoutMs = options.checkTimeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS;
+    this.downloadIdleTimeoutMs = options.downloadIdleTimeoutMs ?? DEFAULT_DOWNLOAD_IDLE_TIMEOUT_MS;
+    this.downloadTimeoutMs = options.downloadTimeoutMs ?? 15 * 60_000;
     this.allowInsecureTestUrls = Boolean(options.allowInsecureTestUrls);
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch;
     this.spawnImpl = options.spawnImpl ?? ((cmd, args, opts) => spawn(cmd, args, opts));
@@ -316,15 +440,58 @@ export class AppUpdater implements DesktopUpdaterApi {
     return snapshot;
   }
 
+  /**
+   * Follows up to `MAX_REDIRECT_HOPS` redirects manually, validating EVERY target
+   * URL via `validateUpdateDownloadUrl` BEFORE sending each request.
+   */
+  private async fetchWithValidatedRedirects(
+    initialUrl: string,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    let currentUrl = validateUpdateDownloadUrl(initialUrl, this.allowInsecureTestUrls);
+
+    for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+      const res = await withAbort(this.fetchImpl(currentUrl, {
+        headers,
+        redirect: 'manual',
+        signal,
+      }), signal);
+
+      if (isRedirectStatus(res.status)) {
+        const location = res.headers.get('location');
+        void res.body?.cancel?.().catch(() => undefined);
+        if (!location) {
+          throw new Error(`Redirect response (HTTP ${res.status}) missing Location header`);
+        }
+        if (hop === MAX_REDIRECT_HOPS) {
+          throw new Error(`Exceeded maximum redirect hops (${MAX_REDIRECT_HOPS}) during update download`);
+        }
+        const resolved = new URL(location, currentUrl).toString();
+        currentUrl = validateUpdateDownloadUrl(resolved, this.allowInsecureTestUrls);
+        continue;
+      }
+
+      if (res.url) {
+        validateUpdateDownloadUrl(res.url, this.allowInsecureTestUrls);
+      }
+      return res;
+    }
+
+    throw new Error('Unexpected redirect loop during update download');
+  }
+
   async checkForUpdates(options?: { silent?: boolean }): Promise<AppUpdateState> {
     if (this.activeCheckPromise) {
       return this.activeCheckPromise;
     }
-    if (this.state.status === 'downloading' || this.state.status === 'installing') {
+    if (this.activeDownloadPromise || this.state.status === 'downloading' || this.state.status === 'installing') {
       return this.getState();
     }
 
     const silent = Boolean(options?.silent);
+    const prevState = this.getState();
+
     const run = async (): Promise<AppUpdateState> => {
       if (!silent) {
         this.setState({
@@ -335,18 +502,32 @@ export class AppUpdater implements DesktopUpdaterApi {
       }
 
       try {
-        const res = await this.fetchImpl(this.apiUrl, {
-          headers: {
+        const signal = AbortSignal.timeout(this.checkTimeoutMs);
+        const res = await this.fetchWithValidatedRedirects(this.apiUrl, {
             Accept: 'application/vnd.github+json',
             'User-Agent': `PYP-Desktop/${this.state.currentVersion}`,
-          },
-        });
+          }, signal);
 
         if (!res.ok) {
           throw new Error(`GitHub Releases API returned HTTP ${res.status}`);
         }
 
-        const release = (await res.json()) as GitHubReleaseResponse;
+        if (!res.body) throw new Error('GitHub release metadata response is empty');
+        const metadataReader = res.body.getReader();
+        const chunks: Buffer[] = [];
+        let metadataBytes = 0;
+        try {
+          while (true) {
+            const { done, value } = await withAbort(metadataReader.read(), signal);
+            if (done) break;
+            metadataBytes += value.byteLength;
+            if (metadataBytes > MAX_METADATA_BYTES) throw new Error('GitHub release metadata is too large');
+            chunks.push(Buffer.from(value));
+          }
+        } finally {
+          void metadataReader.cancel().catch(() => undefined);
+        }
+        const release = JSON.parse(Buffer.concat(chunks).toString('utf8')) as GitHubReleaseResponse;
         if (!release || typeof release.tag_name !== 'string' || !release.tag_name.trim()) {
           throw new Error('Invalid GitHub release metadata (missing tag_name)');
         }
@@ -355,8 +536,47 @@ export class AppUpdater implements DesktopUpdaterApi {
         const checkedAt = new Date().toISOString();
         const isNewer = compareSemver(latestVersion, this.state.currentVersion) > 0;
         const asset = selectReleaseAsset(release.assets, this.isPortable);
+        if (asset && (!Number.isSafeInteger(asset.size) || asset.size <= 0 || asset.size > MAX_DOWNLOAD_BYTES)) {
+          throw new Error('Invalid update asset size');
+        }
+        if (asset) validateUpdateDownloadUrl(asset.browser_download_url, this.allowInsecureTestUrls);
+        if (asset?.digest && !/^sha256:[a-f\d]{64}$/i.test(asset.digest)) {
+          throw new Error('Invalid update asset digest');
+        }
+        const releaseUrl = validateUpdateDownloadUrl(
+          release.html_url || `https://github.com/${this.repo}/releases/tag/${encodeURIComponent(release.tag_name)}`,
+          this.allowInsecureTestUrls,
+        );
+        const previousDigest = this.assetDigest;
+        this.assetDigest = asset?.digest?.toLowerCase();
 
         if (isNewer) {
+          const alreadyDownloadedSameAsset =
+            prevState.status === 'downloaded' &&
+            prevState.latestVersion === latestVersion &&
+            asset?.browser_download_url === prevState.downloadUrl &&
+            asset?.name === prevState.assetName &&
+            asset?.size === prevState.assetSize &&
+            previousDigest === this.assetDigest &&
+            Boolean(prevState.downloadedPath) &&
+            fs.existsSync(prevState.downloadedPath!);
+
+          if (alreadyDownloadedSameAsset) {
+            return this.setState({
+              ...prevState,
+              status: 'downloaded',
+              releaseName: release.name || release.tag_name,
+              releaseNotes: release.body || prevState.releaseNotes || '',
+              publishedAt: release.published_at || prevState.publishedAt,
+              releaseUrl,
+              downloadUrl: asset?.browser_download_url ?? prevState.downloadUrl,
+              assetName: asset?.name ?? prevState.assetName,
+              assetSize: asset?.size ?? prevState.assetSize,
+              checkedAt,
+              error: undefined,
+            });
+          }
+
           return this.setState({
             status: 'available',
             currentVersion: this.state.currentVersion,
@@ -364,8 +584,7 @@ export class AppUpdater implements DesktopUpdaterApi {
             releaseName: release.name || release.tag_name,
             releaseNotes: release.body || '',
             publishedAt: release.published_at,
-            releaseUrl:
-              release.html_url || `https://github.com/${this.repo}/releases/tag/${release.tag_name}`,
+            releaseUrl,
             downloadUrl: asset?.browser_download_url,
             assetName: asset?.name,
             assetSize: asset?.size,
@@ -382,8 +601,7 @@ export class AppUpdater implements DesktopUpdaterApi {
           releaseName: release.name || release.tag_name,
           releaseNotes: release.body || '',
           publishedAt: release.published_at,
-          releaseUrl:
-            release.html_url || `https://github.com/${this.repo}/releases/tag/${release.tag_name}`,
+          releaseUrl,
           isPortable: this.isPortable,
           isPackaged: this.isPackaged,
           checkedAt,
@@ -409,16 +627,26 @@ export class AppUpdater implements DesktopUpdaterApi {
   }
 
   async downloadUpdate(): Promise<AppUpdateState> {
+    if (this.activeCheckPromise) await this.activeCheckPromise;
     if (this.activeDownloadPromise) {
       return this.activeDownloadPromise;
+    }
+    if (this.state.status === 'installing') {
+      return this.getState();
+    }
+    if (this.state.status === 'downloaded' && this.downloadedFile && fs.existsSync(this.downloadedFile.path)) {
+      return this.getState();
     }
 
     const run = async (): Promise<AppUpdateState> => {
       if (!this.state.downloadUrl || !this.state.assetName) {
+        const msg = this.state.releaseUrl
+          ? 'Windows installer asset is not published on this release yet (CI may still be building). View on GitHub or try again shortly.'
+          : 'No downloadable release asset is available. Check for updates first.';
         return this.setState({
           ...this.state,
           status: 'error',
-          error: 'No downloadable release asset is available. Check for updates first.',
+          error: msg,
         });
       }
 
@@ -439,7 +667,30 @@ export class AppUpdater implements DesktopUpdaterApi {
       }
 
       const targetPath = path.join(this.downloadDir, safeAssetName);
-      const partPath = `${targetPath}.${Date.now()}.part`;
+      const partPath = `${targetPath}.${randomUUID()}.part`;
+      let writeStream: fs.WriteStream | null = null;
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let responseBody: ReadableStream<Uint8Array> | null = null;
+
+      const abortController = new AbortController();
+      const totalTimer = setTimeout(() => {
+        abortController.abort(new Error('Update download exceeded total timeout'));
+      }, this.downloadTimeoutMs);
+      let idleTimer: ReturnType<typeof setTimeout> | null = null;
+      const resetIdleTimer = () => {
+        if (idleTimer) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          abortController.abort(
+            new Error(`Update download timed out after ${this.downloadIdleTimeoutMs}ms of inactivity`),
+          );
+        }, this.downloadIdleTimeoutMs);
+      };
+      const clearIdleTimer = () => {
+        if (idleTimer) {
+          clearTimeout(idleTimer);
+          idleTimer = null;
+        }
+      };
 
       try {
         await fsp.mkdir(this.downloadDir, { recursive: true });
@@ -456,18 +707,18 @@ export class AppUpdater implements DesktopUpdaterApi {
             bytesPerSecond: 0,
           },
         });
+        this.downloadedFile = undefined;
 
-        const res = await this.fetchImpl(safeUrl, {
-          headers: {
+        resetIdleTimer();
+        const res = await this.fetchWithValidatedRedirects(
+          safeUrl,
+          {
             'User-Agent': `PYP-Desktop/${this.state.currentVersion}`,
             Accept: 'application/octet-stream',
           },
-          redirect: 'follow',
-        });
-
-        if (res.url) {
-          validateUpdateDownloadUrl(res.url, this.allowInsecureTestUrls);
-        }
+          abortController.signal,
+        );
+        responseBody = res.body;
 
         if (!res.ok) {
           throw new Error(`Failed to download update asset (HTTP ${res.status})`);
@@ -476,15 +727,36 @@ export class AppUpdater implements DesktopUpdaterApi {
           throw new Error('Download response contained no body stream');
         }
 
-        const headerLength = Number(res.headers.get('content-length') || 0);
-        const expectedSize = headerLength > 0 ? headerLength : this.state.assetSize || 0;
+        if (res.status !== 200) throw new Error(`Unexpected download status HTTP ${res.status}`);
+        const contentType = res.headers.get('content-type')?.split(';')[0]?.trim().toLowerCase();
+        if (contentType && ![
+          'application/octet-stream', 'application/x-msdownload', 'application/x-msdos-program',
+          'application/vnd.microsoft.portable-executable', 'binary/octet-stream',
+        ].includes(contentType)) throw new Error(`Invalid update content type: ${contentType}`);
+        const rawLength = res.headers.get('content-length');
+        const headerLength = rawLength === null ? undefined : Number(rawLength);
+        const expectedSize = this.state.assetSize!;
+        if (!Number.isSafeInteger(expectedSize) || expectedSize <= 0 || expectedSize > MAX_DOWNLOAD_BYTES) {
+          throw new Error('Invalid update asset size');
+        }
+        if (headerLength !== undefined && (!/^\d+$/.test(rawLength!) || headerLength !== expectedSize)) {
+          throw new Error('Download Content-Length does not match release asset size');
+        }
+        const encoding = res.headers.get('content-encoding');
+        if (encoding && encoding.toLowerCase() !== 'identity') throw new Error('Encoded update downloads are blocked');
 
-        const writeStream = fs.createWriteStream(partPath);
-        const reader = res.body.getReader();
+        writeStream = fs.createWriteStream(partPath, { flags: 'wx' });
+        writeStream.on('error', (err) => {
+          abortController.abort(err);
+        });
+
+        reader = res.body.getReader();
 
         let transferred = 0;
         const startedAt = Date.now();
         let lastEmitAt = 0;
+        const hash = createHash('sha256');
+        let signature = Buffer.alloc(0);
 
         const emitProgress = (force = false) => {
           const now = Date.now();
@@ -510,42 +782,42 @@ export class AppUpdater implements DesktopUpdaterApi {
           });
         };
 
-        try {
+        const source = Readable.from((async function* () {
           while (true) {
-            const { done, value } = await reader.read();
+            const { done, value } = await withAbort(reader!.read(), abortController.signal);
             if (done) break;
-            if (!value || value.byteLength === 0) continue;
-
+            if (!value?.byteLength) continue;
+            resetIdleTimer();
             transferred += value.byteLength;
-            const okToContinue = writeStream.write(Buffer.from(value));
-            if (!okToContinue) {
-              await new Promise<void>((resolve, reject) => {
-                writeStream.once('drain', resolve);
-                writeStream.once('error', reject);
-              });
+            if (transferred > expectedSize) throw new Error('Downloaded file exceeds release asset size');
+            const chunk = Buffer.from(value);
+            if (signature.length < 2) signature = Buffer.concat([signature, chunk.subarray(0, 2 - signature.length)]);
+            if (signature.length === 2 && signature.toString('ascii') !== 'MZ') {
+              throw new Error('Downloaded update is not a Windows executable');
             }
+            hash.update(chunk);
+            yield chunk;
             emitProgress(false);
           }
-
-          await new Promise<void>((resolve, reject) => {
-            writeStream.once('finish', resolve);
-            writeStream.once('error', reject);
-            writeStream.end();
-          });
-        } catch (streamErr) {
-          writeStream.destroy();
-          throw streamErr;
-        }
+        })());
+        await pipeline(source, writeStream, { signal: abortController.signal });
+        await waitForStreamClose(writeStream);
+        writeStream = null;
+        reader = null;
 
         if (expectedSize > 0 && transferred !== expectedSize) {
           throw new Error(
             `Downloaded file size mismatch: received ${transferred} bytes, expected ${expectedSize} bytes`,
           );
         }
+        if (signature.length < 2) throw new Error('Downloaded update is not a Windows executable');
+        const digest = hash.digest('hex');
+        if (this.assetDigest && this.assetDigest.toLowerCase() !== `sha256:${digest}`) {
+          throw new Error('Downloaded update checksum mismatch');
+        }
 
-        // Replace existing cached file atomically on Windows
-        await fsp.rm(targetPath, { force: true }).catch(() => undefined);
         await fsp.rename(partPath, targetPath);
+        this.downloadedFile = { path: targetPath, size: transferred, digest };
 
         const elapsedSec = Math.max((Date.now() - startedAt) / 1000, 0.001);
         return this.setState({
@@ -561,13 +833,29 @@ export class AppUpdater implements DesktopUpdaterApi {
           },
         });
       } catch (err) {
+        abortController.abort(err);
+        if (reader) {
+          void reader.cancel().catch(() => undefined);
+          reader = null;
+        } else if (responseBody) {
+          void responseBody.cancel().catch(() => undefined);
+        }
+        if (writeStream) {
+          writeStream.destroy();
+          await waitForStreamClose(writeStream);
+          writeStream = null;
+        }
         await fsp.rm(partPath, { force: true }).catch(() => undefined);
-        const message = err instanceof Error ? err.message : String(err);
+        const failure = abortController.signal.reason ?? err;
+        const message = failure instanceof Error ? failure.message : String(failure);
         return this.setState({
           ...this.state,
           status: 'error',
           error: message,
         });
+      } finally {
+        clearIdleTimer();
+        clearTimeout(totalTimer);
       }
     };
 
@@ -578,7 +866,35 @@ export class AppUpdater implements DesktopUpdaterApi {
   }
 
   async installUpdate(): Promise<InstallUpdateResult> {
+    if (this.activeCheckPromise) await this.activeCheckPromise;
+    if (this.activeInstallPromise) return this.activeInstallPromise;
+    this.activeInstallPromise = this.runInstallUpdate().finally(() => {
+      if (this.state.status !== 'installing') this.activeInstallPromise = null;
+    });
+    return this.activeInstallPromise;
+  }
+
+  private async launch(command: string, args: string[], options: SpawnOptions): Promise<void> {
+    const child = this.spawnImpl(command, args, options);
+    if (child.once) {
+      await new Promise<void>((resolve, reject) => {
+        const timer = setTimeout(() => reject(new Error('Update launcher timed out')), 10_000);
+        child.once!('error', (err: Error) => {
+          clearTimeout(timer);
+          reject(err);
+        });
+        child.once!('spawn', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    child.unref?.();
+  }
+
+  private async runInstallUpdate(): Promise<InstallUpdateResult> {
     const downloadedPath = this.state.downloadedPath;
+    const downloadedFile = this.downloadedFile;
 
     if (!downloadedPath || !fs.existsSync(downloadedPath)) {
       if (!this.isPackaged && this.state.releaseUrl && this.openExternal) {
@@ -596,49 +912,107 @@ export class AppUpdater implements DesktopUpdaterApi {
       status: 'installing',
       error: undefined,
     });
-
-    // Unpackaged dev mode: reveal downloaded installer cleanly without killing dev session
-    if (!this.isPackaged) {
-      if (this.revealInFolder) {
-        await this.revealInFolder(downloadedPath);
-      } else if (this.state.releaseUrl && this.openExternal) {
-        await this.openExternal(this.state.releaseUrl);
+    try {
+      if (!downloadedFile || downloadedFile.path !== downloadedPath) {
+        throw new Error('Update file has not been verified');
       }
-      return {
-        ok: true,
-        message: `Revealed downloaded update at ${downloadedPath}`,
-      };
+      resolveLocalPath(downloadedPath);
+      const stat = await fsp.lstat(downloadedPath);
+      if (!stat.isFile() || stat.size !== downloadedFile.size) {
+        throw new Error('Downloaded update file changed before installation');
+      }
+      const hash = createHash('sha256');
+      for await (const chunk of fs.createReadStream(downloadedPath)) hash.update(chunk);
+      if (hash.digest('hex') !== downloadedFile.digest) {
+        throw new Error('Downloaded update checksum changed before installation');
+      }
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      this.setState({ ...this.state, status: 'error', error: message });
+      return { ok: false, error: message };
     }
 
+    // Unpackaged dev mode: reveal downloaded installer cleanly and restore 'downloaded' status
+    // so the user is never locked out of checking/re-installing updates.
+    if (!this.isPackaged) {
+      try {
+        if (this.revealInFolder) {
+          await this.revealInFolder(downloadedPath);
+        } else if (this.state.releaseUrl && this.openExternal) {
+          await this.openExternal(this.state.releaseUrl);
+        }
+        this.setState({
+          ...this.state,
+          status: 'downloaded',
+          error: undefined,
+        });
+        return {
+          ok: true,
+          message: `Revealed downloaded update at ${downloadedPath}`,
+        };
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.setState({
+          ...this.state,
+          status: 'error',
+          error: message,
+        });
+        return { ok: false, error: message };
+      }
+    }
+
+    let pendingScript: string | undefined;
     try {
-      if (this.isPortable && this.portableExecutableFile) {
+      if (this.isPortable) {
+        if (!this.portableExecutableFile) throw new Error('Portable executable path is missing');
         await fsp.mkdir(this.downloadDir, { recursive: true });
         const scriptPath = path.join(
           this.downloadDir,
-          `pyp-portable-update-${this.pid}-${Date.now()}.cmd`,
+          `pyp-portable-update-${this.pid}-${Date.now()}.ps1`,
         );
         const scriptContent = buildPortableUpdateScript({
           pid: this.pid,
           targetExe: this.portableExecutableFile,
           downloadedExe: downloadedPath,
+          expectedDigest: downloadedFile.digest,
         });
-        await fsp.writeFile(scriptPath, scriptContent, 'utf8');
+        // Write UTF-8 with BOM (\uFEFF) so Windows PowerShell 5.1 reads Vietnamese/Unicode paths accurately
+        await fsp.writeFile(scriptPath, `\uFEFF${scriptContent}`, 'utf8');
+        pendingScript = scriptPath;
 
-        const cmdExe = process.env.ComSpec || 'cmd.exe';
-        const child = this.spawnImpl(cmdExe, ['/d', '/c', scriptPath], {
-          detached: true,
-          stdio: 'ignore',
-          windowsHide: true,
-        });
-        child?.unref?.();
+        const psExe = path.join(
+          process.env.SystemRoot || 'C:\\Windows',
+          'System32',
+          'WindowsPowerShell',
+          'v1.0',
+          'powershell.exe',
+        );
+        const executable = fs.existsSync(psExe) ? psExe : 'powershell.exe';
+        await this.launch(
+          executable,
+          [
+            '-NoProfile',
+            '-NonInteractive',
+            '-WindowStyle',
+            'Hidden',
+            '-ExecutionPolicy',
+            'Bypass',
+            '-File',
+            scriptPath,
+          ],
+          {
+            detached: true,
+            stdio: 'ignore',
+            windowsHide: true,
+          },
+        );
       } else {
         // Packaged NSIS Setup installer
-        const child = this.spawnImpl(downloadedPath, [], {
+        await this.launch(downloadedPath, [], {
           detached: true,
           stdio: 'ignore',
           windowsHide: false,
         });
-        child?.unref?.();
       }
 
       if (this.onQuit) {
@@ -656,6 +1030,7 @@ export class AppUpdater implements DesktopUpdaterApi {
           : 'Launched installer and exiting app.',
       };
     } catch (err) {
+      if (pendingScript) await fsp.rm(pendingScript, { force: true }).catch(() => undefined);
       const message = err instanceof Error ? err.message : String(err);
       this.setState({
         ...this.state,

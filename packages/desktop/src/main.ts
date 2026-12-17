@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   app,
   BrowserWindow,
@@ -10,6 +10,7 @@ import {
   Menu,
   nativeImage,
   nativeTheme,
+  session,
   shell,
 } from 'electron';
 import { parseCliArgs } from './args.js';
@@ -23,6 +24,12 @@ import { createCoreAdapter } from './core-adapter.js';
 import { createIpcHandlers, registerIpcHandlers } from './ipc.js';
 import { buildApplicationMenuTemplate } from './menu.js';
 import { AppUpdater } from './updater.js';
+import {
+  buildContentSecurityPolicy,
+  isTrustedIpcSender,
+  isTrustedRendererUrl,
+  validateDevUrl,
+} from './security.js';
 import type {
   AppUpdateState,
   DesktopDialogApi,
@@ -37,12 +44,15 @@ import type {
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 const APP_TITLE = 'PYP — Push Your Problem';
-const DARK_BG = '#0b1120';
-const LIGHT_BG = '#f1f5f9';
+const DARK_BG = '#111214';
+const LIGHT_BG = '#ffffff';
 
 let mainWindow: BrowserWindow | null = null;
 let activeHandlers: ReturnType<typeof createIpcHandlers> | null = null;
+let startupCheckTimer: ReturnType<typeof setTimeout> | null = null;
+let securityPoliciesInstalled = false;
 let currentLang = 'en';
+let trustedRendererUrl: string | undefined;
 
 function resolveIconPath(): string | undefined {
   const candidates = [
@@ -77,6 +87,30 @@ function resolveRendererHtmlPath(): string | null {
   return null;
 }
 
+function installSecurityPolicies(devUrl?: string): void {
+  if (securityPoliciesInstalled) return;
+  securityPoliciesInstalled = true;
+
+  const csp = buildContentSecurityPolicy(devUrl);
+  const ses = session.defaultSession;
+
+  // Deny unneeded browser permissions (camera, mic, geolocation, notifications, etc.)
+  ses.setPermissionRequestHandler((_webContents, _permission, callback) => {
+    callback(false);
+  });
+  ses.setPermissionCheckHandler(() => false);
+
+  // Enforce strict Content Security Policy on renderer responses
+  ses.webRequest.onHeadersReceived((details, callback) => {
+    const responseHeaders = { ...(details.responseHeaders ?? {}) };
+    for (const name of Object.keys(responseHeaders)) {
+      if (name.toLowerCase() === 'content-security-policy') delete responseHeaders[name];
+    }
+    responseHeaders['Content-Security-Policy'] = [csp];
+    callback({ responseHeaders });
+  });
+}
+
 function buildMissingUiFallbackHtml(searchedPath: string): string {
   const html = `<!doctype html>
 <html lang="en">
@@ -86,20 +120,20 @@ function buildMissingUiFallbackHtml(searchedPath: string): string {
   <style>
     body {
       margin: 0; font-family: system-ui, -apple-system, Segoe UI, sans-serif;
-      background: ${DARK_BG}; color: #e2e8f0;
+      background: ${DARK_BG}; color: #eceef2;
       display: flex; align-items: center; justify-content: center; height: 100vh;
     }
     .card {
-      max-width: 560px; padding: 32px; border-radius: 16px;
-      background: #111827; border: 1px solid #334155;
+      max-width: 560px; padding: 32px; border-radius: 8px;
+      background: #1c1f24; border: 1px solid #2a2e35;
       box-shadow: 0 20px 50px rgba(0,0,0,0.45);
     }
-    h1 { margin-top: 0; font-size: 20px; color: #38bdf8; }
+    h1 { margin-top: 0; font-size: 20px; color: #eceef2; }
     code {
       display: inline-block; padding: 4px 8px; border-radius: 6px;
-      background: #1e293b; color: #f8fafc; font-size: 13px;
+      background: #111316; color: #eceef2; font-size: 13px; border: 1px solid #2a2e35;
     }
-    p { line-height: 1.6; color: #cbd5e1; }
+    p { line-height: 1.6; color: #9ca3af; }
   </style>
 </head>
 <body>
@@ -107,7 +141,7 @@ function buildMissingUiFallbackHtml(searchedPath: string): string {
     <h1>${APP_TITLE}</h1>
     <p>The desktop UI bundle (<code>packages/web/dist/index.html</code>) was not found.</p>
     <p>Run <code>npm run build</code> from the workspace root (or set <code>PYP_DEV_URL=http://localhost:5173</code> during development) and relaunch.</p>
-    <p style="font-size:12px;color:#94a3b8;">Searched: ${searchedPath.replace(/</g, '&lt;')}</p>
+    <p style="font-size:12px;color:#6b7280;">Searched: ${searchedPath.replace(/</g, '&lt;')}</p>
   </div>
 </body>
 </html>`;
@@ -200,6 +234,17 @@ async function createMainWindow(options: {
   const icon = iconPath ? nativeImage.createFromPath(iconPath) : undefined;
   const hideMenuBar = process.platform !== 'darwin';
 
+  const validDevUrl = options.devUrl && !app.isPackaged
+    ? validateDevUrl(options.devUrl.trim())
+    : undefined;
+  const htmlPath = validDevUrl ? null : resolveRendererHtmlPath();
+  const rendererUrl = validDevUrl ?? (htmlPath
+    ? pathToFileURL(htmlPath).href
+    : buildMissingUiFallbackHtml(path.resolve(__dirname, '../../web/dist/index.html')));
+  trustedRendererUrl = rendererUrl;
+
+  installSecurityPolicies(validDevUrl);
+
   const win = new BrowserWindow({
     width: 1440,
     height: 900,
@@ -227,71 +272,78 @@ async function createMainWindow(options: {
 
   mainWindow = win;
 
+  let showWinTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearShowTimer = () => {
+    if (showWinTimer) {
+      clearTimeout(showWinTimer);
+      showWinTimer = null;
+    }
+  };
+
   // Prevent white flash on launch (keep hidden during automated smoke/screenshot runs)
   if (!options.headlessMode) {
     let shown = false;
     const showWin = () => {
+      clearShowTimer();
       if (!shown && !win.isDestroyed()) {
         shown = true;
         win.show();
       }
     };
     win.once('ready-to-show', showWin);
-    setTimeout(showWin, 3000);
+    showWinTimer = setTimeout(showWin, 3000);
   }
+
+  // Block embedded <webview> tags outright
+  win.webContents.on('will-attach-webview', (event) => {
+    event.preventDefault();
+  });
 
   // Open external links in OS default browser instead of spawning new Electron windows
   win.webContents.setWindowOpenHandler(({ url }) => {
     try {
       const safeUrl = validateExternalUrl(url);
-      void shell.openExternal(safeUrl);
+      void shell.openExternal(safeUrl).catch(() => undefined);
     } catch {
       // Block unsafe protocols
     }
     return { action: 'deny' };
   });
 
-  // Restrict in-window navigation to our own file:// UI or configured devUrl origin
-  const allowedOrigin = options.devUrl ? new URL(options.devUrl).origin : null;
+  // Strictly confine in-window navigation to our exact loaded index.html or validated devUrl origin
   win.webContents.on('will-navigate', (event, targetUrl) => {
-    if (targetUrl.startsWith('file://') || targetUrl.startsWith('data:text/html')) {
-      return;
-    }
-    if (allowedOrigin) {
-      try {
-        if (new URL(targetUrl).origin === allowedOrigin) {
-          return;
-        }
-      } catch {
-        // Fall through to preventDefault
-      }
-    }
+    if (isTrustedRendererUrl(targetUrl, rendererUrl)) return;
     event.preventDefault();
     try {
       const safeUrl = validateExternalUrl(targetUrl);
-      void shell.openExternal(safeUrl);
+      void shell.openExternal(safeUrl).catch(() => undefined);
     } catch {
-      // Blocked
+      // Block arbitrary file://, data:text/html, javascript:, etc.
     }
+  });
+  win.webContents.on('will-frame-navigate', (event) => {
+    if (!event.isMainFrame || !isTrustedRendererUrl(event.url, rendererUrl)) {
+      event.preventDefault();
+    }
+  });
+  win.webContents.on('will-redirect', (event, targetUrl) => {
+    if (!isTrustedRendererUrl(targetUrl, rendererUrl)) event.preventDefault();
   });
 
   win.on('closed', () => {
+    clearShowTimer();
     if (mainWindow === win) {
       mainWindow = null;
+      trustedRendererUrl = undefined;
     }
   });
 
-  if (options.devUrl) {
-    await win.loadURL(options.devUrl);
+  if (validDevUrl) {
+    await win.loadURL(validDevUrl);
+  } else if (htmlPath) {
+    await win.loadFile(htmlPath);
   } else {
-    const htmlPath = resolveRendererHtmlPath();
-    if (htmlPath) {
-      await win.loadFile(htmlPath);
-    } else {
-      await win.loadURL(
-        buildMissingUiFallbackHtml(path.resolve(__dirname, '../../web/dist/index.html')),
-      );
-    }
+    await win.loadURL(rendererUrl);
   }
 
   return win;
@@ -454,7 +506,7 @@ async function bootstrap(): Promise<void> {
   const isCaptureMode = Boolean(cliArgs.captureScreenshotsDir);
   const headlessMode = cliArgs.smokeTest || isCaptureMode;
 
-  // Start with dark native chrome matching our default dark Midnight Slate palette
+  // Start with dark native chrome matching our Graphite dark canvas
   nativeTheme.themeSource = 'dark';
 
   let savedWorkspaceDir: string | undefined;
@@ -498,6 +550,7 @@ async function bootstrap(): Promise<void> {
   const shellApi: DesktopShellApi = {
     openPath: (targetPath) => shell.openPath(targetPath),
     openExternal: (url) => shell.openExternal(url),
+    showItemInFolder: (targetPath) => shell.showItemInFolder(targetPath),
   };
 
   const nativeThemeApi: DesktopNativeThemeApi = {
@@ -535,7 +588,9 @@ async function bootstrap(): Promise<void> {
   });
   activeHandlers = handlers;
 
-  registerIpcHandlers(ipcMain, handlers);
+  registerIpcHandlers(ipcMain, handlers, (event) =>
+    isTrustedIpcSender(event, mainWindow?.webContents, trustedRendererUrl),
+  );
   installApplicationMenu(version);
 
   const consoleErrors: string[] = [];
@@ -618,7 +673,8 @@ async function bootstrap(): Promise<void> {
   }
 
   // Trigger a silent background update check 5s after startup (skipped in smoke/screenshot modes)
-  const startupCheckTimer = setTimeout(() => {
+  startupCheckTimer = setTimeout(() => {
+    startupCheckTimer = null;
     void updater.checkForUpdates({ silent: true });
   }, 5000);
   startupCheckTimer.unref?.();
@@ -635,7 +691,8 @@ if (!hasLock) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv, workingDirectory) => {
-    const secondArgs = parseCliArgs(argv.slice(1), process.env, workingDirectory);
+    // Pass empty env so stale PYP_WORKSPACE_DIR from the first instance never overwrites workspace
+    const secondArgs = parseCliArgs(argv.slice(1), {}, workingDirectory);
     if (mainWindow && !mainWindow.isDestroyed()) {
       if (mainWindow.isMinimized()) {
         mainWindow.restore();
@@ -655,6 +712,13 @@ if (!hasLock) {
       process.stderr.write(`Failed to start PYP Desktop App: ${String(err)}\n`);
       app.exit(1);
     });
+
+  app.on('will-quit', () => {
+    if (startupCheckTimer) {
+      clearTimeout(startupCheckTimer);
+      startupCheckTimer = null;
+    }
+  });
 
   app.on('window-all-closed', () => {
     if (process.platform !== 'darwin') {

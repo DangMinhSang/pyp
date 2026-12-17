@@ -14,30 +14,25 @@ import { fileURLToPath } from 'node:url';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const rootDir = path.resolve(__dirname, '..');
 
-const cliEntry = path.join(rootDir, 'packages', 'cli', 'src', 'bin.ts');
-const coreEntry = path.join(rootDir, 'packages', 'core', 'src', 'index.ts');
-const outFile = path.join(rootDir, 'bin', 'pyp.mjs');
+export function shouldPrepare(projectDir = rootDir, env = process.env) {
+  const normalized = projectDir.replace(/\\/g, '/');
+  return env.npm_config_global === 'true' || env.NPM_CONFIG_GLOBAL === 'true' ||
+    /(?:^|\/)(?:node_modules|_cacache)(?:\/|$)/i.test(normalized) ||
+    /(?:^|\/)git-clone[^/]*(?:\/|$)/i.test(normalized) ||
+    Boolean(env.npm_package_resolved?.startsWith('git+'));
+}
 
-const isGlobalOrGitInstall =
-  process.env.npm_config_global === 'true' ||
-  process.env.NPM_CONFIG_GLOBAL === 'true' ||
-  rootDir.includes('_cacache') ||
-  rootDir.includes('git-clone') ||
-  rootDir.includes('node_modules');
-
-if (
-  isGlobalOrGitInstall &&
-  fs.existsSync(cliEntry) &&
-  fs.existsSync(coreEntry) &&
-  !fs.existsSync(outFile)
-) {
-  const cleanEnv = { ...process.env };
-  delete cleanEnv.npm_config_global;
-  delete cleanEnv.NPM_CONFIG_GLOBAL;
-
-  execFileSync(process.execPath, [path.join(__dirname, 'bundle-cli.mjs')], {
-    cwd: rootDir,
+export function preparePackage(projectDir = rootDir, env = process.env) {
+  const cliEntry = path.join(projectDir, 'packages', 'cli', 'src', 'bin.ts');
+  const coreEntry = path.join(projectDir, 'packages', 'core', 'src', 'index.ts');
+  if (!shouldPrepare(projectDir, env) || !fs.existsSync(cliEntry) || !fs.existsSync(coreEntry)) return false;
+  const cleanEnv = Object.fromEntries(Object.entries(env).filter(([key]) => key.toLowerCase() !== 'npm_config_global'));
+  execFileSync(process.execPath, [path.join(projectDir, 'scripts', 'bundle-cli.mjs')], {
+    cwd: projectDir,
     env: cleanEnv,
     stdio: 'inherit',
   });
+  return true;
 }
+
+preparePackage();

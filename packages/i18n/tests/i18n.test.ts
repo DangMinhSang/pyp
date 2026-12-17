@@ -98,6 +98,7 @@ describe('@pyp/i18n — UI & CLI locales', () => {
       'packages.',
       'vcs.',
       'workspace.',
+      'sharing.',
       'api.',
       'cli.',
       'desktop.',
@@ -108,11 +109,76 @@ describe('@pyp/i18n — UI & CLI locales', () => {
       expect(matching.length, `Missing keys for namespace "${prefix}"`).toBeGreaterThan(0);
     }
 
-    const solutionTags = ['MA', 'OK', 'RJ', 'TL', 'TO', 'WA', 'PE', 'ML', 'RE'] as const;
+    const solutionTags = ['MA', 'OK', 'RJ', 'TL', 'TO', 'WA', 'PE', 'ML', 'RE', 'TM', 'NR'] as const;
     for (const tag of solutionTags) {
       for (const locale of SUPPORTED_UI_LOCALES) {
         expect(translate(locale, `solutions.tags.${tag}`)).toContain(tag);
       }
+    }
+  });
+
+  it('resolves dynamic sharing labels and preserves Polygon permission names', () => {
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      const t = createTranslator(locale);
+      for (const reason of ['invalidContext', 'invalidLogin', 'invalidPermission', 'groupReadOnly', 'ownerReadOnly', 'unchanged']) {
+        const key = `sharing.${reason}`;
+        expect(t.raw(key), `${locale}.${key}`).not.toBe(key);
+      }
+      expect(t.raw('sharing.permission.NONE')).not.toBe('sharing.permission.NONE');
+      expect(t.raw('sharing.permission.READ')).toContain('READ');
+      expect(t.raw('sharing.permission.WRITE')).toContain('READ / WRITE');
+      expect(t.raw('sharing.permission.OWNER')).toContain('OWNER');
+    }
+  });
+
+  it('resolves workspace publishing and statement editor labels through t.raw', () => {
+    const keys: TranslationKey[] = [
+      'workspace.checkerPreset', 'workspace.includeLibraries', 'workspace.librariesHint',
+      'workspace.publish', 'workspace.createRemote', 'workspace.createRemoteHint',
+      'statements.unsavedChanges', 'statements.savedDraft', 'statements.compiling', 'statements.allSections',
+      'statements.insertMath', 'statements.insertBold', 'statements.insertCode', 'statements.insertList',
+      'statements.insertLink', 'statements.sectionNavigation', 'statements.tools', 'statements.source',
+      'statements.language', 'statements.emptyTitle',
+    ];
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      const t = createTranslator(locale);
+      for (const key of keys) {
+        expect(t.raw(key), `${locale}.${key}`).not.toBe(key);
+      }
+    }
+  });
+
+  it('interpolates sharing and workspace messages without changing technical details', () => {
+    const error = 'Polygon API error: [403] $& {login}\nmethod=problem.setAccess';
+    const messages = [
+      ['sharing.permissionFor', { login: 'alice' }],
+      ['sharing.confirmChange', { login: 'alice', permission: 'READ / WRITE' }],
+      ['sharing.confirmRevoke', { login: 'alice' }],
+      ['sharing.error', { error }],
+      ['workspace.createRemoteConfirm', { name: 'Range Sum', profile: 'contest-profile' }],
+      ['workspace.publishSuccess', { problemId: 9142 }],
+      ['statements.resourceUploaded', { count: 3 }],
+      ['cli.errApiFailed', { message: error }],
+    ] as const;
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      const t = createTranslator(locale);
+      for (const [key, params] of messages) {
+        const placeholders = Object.keys(params).map((param) => `{${param}}`).sort();
+        expect(extractPlaceholders(t.raw(key)), `${locale}.${key}`).toEqual(placeholders);
+        const rendered = t.raw(key, params);
+        for (const value of Object.values(params)) {
+          expect(rendered, `${locale}.${key}`).toContain(String(value));
+        }
+      }
+    }
+  });
+
+  it('keeps empty and multiline title errors distinct', () => {
+    expect(en['statements.emptyTitle']).toContain('cannot be empty');
+    expect(en['statements.multilineError']).toContain('single line');
+    for (const locale of SUPPORTED_UI_LOCALES) {
+      const t = createTranslator(locale);
+      expect(t.raw('statements.emptyTitle')).not.toBe(t.raw('statements.multilineError'));
     }
   });
 
@@ -159,6 +225,15 @@ describe('@pyp/i18n — UI & CLI locales', () => {
     expect(t('zh', 'updater.downloaded', { version: '1.2.0' })).toContain('1.2.0');
     expect(t('ja', 'updater.upToDate', { version: '1.0.0' })).toContain('1.0.0');
     expect(t('ru', 'updater.checkFailed', { error: 'timeout' })).toContain('timeout');
+
+    // Audit fix regression assertions (#87)
+    expect(t('en', 'statements.multilineError')).toContain('single line');
+    expect(t('en', 'statements.previewRenderError', { error: 'syntax' })).toContain('syntax');
+    expect(t('en', 'workspace.sectionTests')).toBe('Tests');
+    expect(t('vi', 'nav.workspaceGroup')).toBe('Không gian làm việc');
+    expect(t('vi', 'vcs.shortDiscard')).toBe('Hoàn tác');
+    expect(t('en', 'statements.outputUnavailable')).toContain('Main Solution');
+    expect(t('en', 'common.discardChangesConfirm')).toContain('Discard');
   });
 
   it('handles locale resolution, translator factory, and fallbacks gracefully', () => {

@@ -1,6 +1,6 @@
 {
   "name": "@pyp/desktop",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Native Electron Desktop App for PYP — Push Your Problem (Codeforces Polygon IDE)",
   "author": "DangMinhSang",
   "license": "MIT",
@@ -33,16 +33,16 @@
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
-    "electron": "35.7.5",
+    "electron": "42.11.16",
     "electron-builder": "^26.0.12",
     "typescript": "^5.7.2",
-    "vitest": "^3.0.5"
+    "vitest": "^5.1.2"
   },
   "build": {
     "appId": "com.dangminhsang.pyp",
     "productName": "PYP - Push Your Problem",
     "copyright": "Copyright © 2026 DangMinhSang & PYP Contributors",
-    "electronVersion": "35.7.5",
+    "electronVersion": "42.11.16",
     "npmRebuild": false,
     "buildDependenciesFromSource": false,
     "directories": {

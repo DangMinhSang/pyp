@@ -1,27 +1,11 @@
-import React, { useEffect, useState } from 'react';
-import {
-  ArrowUpCircle,
-  CheckCircle2,
-  Download,
-  ExternalLink,
-  Eye,
-  EyeOff,
-  FolderOpen,
-  FolderSearch,
-  KeyRound,
-  Lock,
-  Plus,
-  RefreshCw,
-  ShieldCheck,
-  Trash2,
-  Wifi,
-  XCircle,
-} from 'lucide-react';
+import React, { useLayoutEffect, useRef, useState } from 'react';
+import { Download, ExternalLink, Eye, EyeOff, FolderSearch, RefreshCw, Terminal, Trash2, Wifi } from 'lucide-react';
 import { useApp } from '../context/AppContext';
-import { useI18n, type UiLocale } from '../lib/i18n';
+import { useI18n } from '../lib/i18n';
 import { api } from '../lib/api';
 import { cn, formatBytes } from '../lib/utils';
 import { Badge } from '../components/Badge';
+import { Modal } from '../components/Modal';
 import { DualRingSpinner } from '../components/Spinner';
 import type { ProfileSummary } from '../types/polygon';
 
@@ -29,736 +13,384 @@ const DEFAULT_API_URL = 'https://polygon.codeforces.com/api';
 
 export function AuthSettingsView() {
   const {
-    isDesktop,
-    appVersion,
-    profiles,
-    activeProfile,
-    workspaceDir,
-    setWorkspaceDir,
-    refreshProfiles,
-    updateState,
-    setUpdateModalOpen,
-    checkForUpdates,
-    downloadUpdate,
-    installUpdate,
-    toast,
+    isDesktop, appVersion, profiles, activeProfile, workspaceDir, setWorkspaceDir, refreshProfiles,
+    updateState, setUpdateModalOpen, checkForUpdates, downloadUpdate, installUpdate, toast, setActiveTab,
   } = useApp();
   const { locale, setLocale, locales, t } = useI18n();
-
   const [editingName, setEditingName] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [apiKey, setApiKey] = useState('');
   const [apiSecret, setApiSecret] = useState('');
   const [apiUrl, setApiUrl] = useState(DEFAULT_API_URL);
-  const [setActive, setSetActive] = useState(true);
+  const [makeActive, setMakeActive] = useState(true);
   const [showSecret, setShowSecret] = useState(false);
-
-  const [saving, setSaving] = useState(false);
+  const [busyTarget, setBusyTarget] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [testingTarget, setTestingTarget] = useState<string | null>(null);
-  const [testResult, setTestResult] = useState<{
-    target: string;
-    ok: boolean;
-    message: string;
-  } | null>(null);
-
+  const [testResult, setTestResult] = useState<{ target: string; ok: boolean; message: string } | null>(null);
   const [dirInput, setDirInput] = useState(workspaceDir);
   const [savingConfig, setSavingConfig] = useState(false);
+  const [browsing, setBrowsing] = useState(false);
+  const [refreshingProfiles, setRefreshingProfiles] = useState(false);
+  const mountedRef = useRef(false);
+  const scopeRef = useRef(0);
+  const testRequestRef = useRef(0);
+  const formRevisionRef = useRef(0);
+  const dirRevisionRef = useRef(0);
+  const mutationBusyRef = useRef(false);
+  const configBusyRef = useRef(false);
+  const browseBusyRef = useRef(false);
+  const refreshBusyRef = useRef(false);
+  const workspaceRef = useRef(workspaceDir);
+  workspaceRef.current = workspaceDir;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      scopeRef.current += 1;
+      testRequestRef.current += 1;
+    };
+  }, []);
+
+  useLayoutEffect(() => {
+    scopeRef.current += 1;
+    testRequestRef.current += 1;
+    setTestingTarget(null);
+    setTestResult(null);
+    setDeleteTarget(null);
+  }, [activeProfile]);
+
+  useLayoutEffect(() => {
+    dirRevisionRef.current += 1;
     setDirInput(workspaceDir);
   }, [workspaceDir]);
 
-  const resetForm = () => {
+  const invalidateTest = () => {
+    testRequestRef.current += 1;
+    setTestingTarget(null);
+    setTestResult(null);
+  };
+
+  const changeForm = (change: () => void) => {
+    formRevisionRef.current += 1;
+    invalidateTest();
+    change();
+  };
+
+  const resetForm = () => changeForm(() => {
     setEditingName(null);
     setName('');
     setApiKey('');
     setApiSecret('');
     setApiUrl(DEFAULT_API_URL);
-    setSetActive(true);
+    setMakeActive(true);
     setShowSecret(false);
-  };
+  });
 
-  const handleEditProfile = (profile: ProfileSummary) => {
+  const editProfile = (profile: ProfileSummary) => changeForm(() => {
     setEditingName(profile.name);
     setName(profile.name);
     setApiKey(profile.apiKey);
     setApiSecret('');
     setApiUrl(profile.apiUrl || DEFAULT_API_URL);
-    setSetActive(profile.name === activeProfile);
-  };
+    setMakeActive(profile.name === activeProfile);
+    setShowSecret(false);
+  });
 
-  const handleSaveProfile = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!name.trim() || !apiKey.trim()) {
-      toast.error(`${t('auth.profileName')} & ${t('auth.apiKey')} ${t('common.required')}`);
+  const handleSaveProfile = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (mutationBusyRef.current) return;
+    if (!name.trim() || !apiKey.trim() || (!editingName && !apiSecret.trim())) {
+      toast.warning(`${t('auth.profileName')}, ${t('auth.apiKey')}, ${t('auth.apiSecret')}: ${t('common.required')}`);
       return;
     }
-    if (!editingName && !apiSecret.trim()) {
-      toast.error(`${t('auth.apiSecret')} ${t('common.required')}`);
-      return;
-    }
-    setSaving(true);
+    const snapshot = { name: name.trim(), apiKey: apiKey.trim(), apiSecret: apiSecret.trim() || undefined,
+      apiUrl: apiUrl.trim() || DEFAULT_API_URL, setActive: makeActive };
+    const revision = formRevisionRef.current;
+    mutationBusyRef.current = true;
+    setBusyTarget('__form__');
+    invalidateTest();
     try {
-      await api.saveProfile({
-        name: name.trim(),
-        apiKey: apiKey.trim(),
-        apiSecret: apiSecret.trim() || undefined,
-        apiUrl: apiUrl.trim() || DEFAULT_API_URL,
-        setActive,
-      });
+      await api.saveProfile(snapshot);
       await refreshProfiles();
-      toast.success(t('auth.profileSaved', { name: name.trim() }));
-      resetForm();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (!mountedRef.current) return;
+      toast.success(t('auth.profileSaved', { name: snapshot.name }));
+      if (formRevisionRef.current === revision) resetForm();
+    } catch (error) {
+      if (mountedRef.current) toast.error(error instanceof Error ? error.message : String(error));
     } finally {
-      setSaving(false);
+      mutationBusyRef.current = false;
+      if (mountedRef.current) setBusyTarget(null);
     }
   };
 
-  const handleDeleteProfile = async (profileName: string) => {
-    if (!window.confirm(t('auth.deleteProfileConfirm', { name: profileName }))) return;
+  const handleDeleteProfile = async () => {
+    if (!deleteTarget || mutationBusyRef.current) return;
+    const target = deleteTarget;
+    const revision = formRevisionRef.current;
+    mutationBusyRef.current = true;
+    setBusyTarget(target);
+    invalidateTest();
     try {
-      await api.deleteProfile(profileName);
+      await api.deleteProfile(target);
       await refreshProfiles();
-      toast.success(t('auth.profileDeleted', { name: profileName }));
-      if (editingName === profileName) resetForm();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (!mountedRef.current) return;
+      toast.success(t('auth.profileDeleted', { name: target }));
+      setDeleteTarget(null);
+      if (editingName === target && revision === formRevisionRef.current) resetForm();
+    } catch (error) {
+      if (mountedRef.current) toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      mutationBusyRef.current = false;
+      if (mountedRef.current) setBusyTarget(null);
     }
   };
 
   const handleActivateProfile = async (profileName: string) => {
+    if (mutationBusyRef.current) return;
+    mutationBusyRef.current = true;
+    setBusyTarget(profileName);
+    invalidateTest();
     try {
       await api.activateProfile(profileName);
       await refreshProfiles();
-      toast.success(t('auth.profileActivated', { name: profileName }));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current) toast.success(t('auth.profileActivated', { name: profileName }));
+    } catch (error) {
+      if (mountedRef.current) toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      mutationBusyRef.current = false;
+      if (mountedRef.current) setBusyTarget(null);
     }
   };
 
-  const handleTestSavedProfile = async (profileName: string) => {
-    setTestingTarget(profileName);
+  const handleRefreshProfiles = async () => {
+    if (refreshBusyRef.current || mutationBusyRef.current) return;
+    refreshBusyRef.current = true;
+    setRefreshingProfiles(true);
+    try {
+      await refreshProfiles();
+    } finally {
+      refreshBusyRef.current = false;
+      if (mountedRef.current) setRefreshingProfiles(false);
+    }
+  };
+
+  const testCredentials = async (target: string, credentials: Parameters<typeof api.testProfile>[0]) => {
+    const requestId = ++testRequestRef.current;
+    const scope = scopeRef.current;
+    const isCurrent = () => mountedRef.current && scopeRef.current === scope && testRequestRef.current === requestId;
+    setTestingTarget(target);
     setTestResult(null);
     try {
-      const res = await api.testProfile({ name: profileName });
-      if (res.ok) {
-        const msg = t('auth.connectionOk', { count: res.problemCount ?? 0 });
-        setTestResult({ target: profileName, ok: true, message: msg });
-        toast.success(msg);
-      } else {
-        const msg = t('auth.connectionFailed', { error: res.error || 'Unknown error' });
-        setTestResult({ target: profileName, ok: false, message: msg });
-        toast.error(msg);
-      }
-    } catch (err) {
-      const msg = t('auth.connectionFailed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      setTestResult({ target: profileName, ok: false, message: msg });
-      toast.error(msg);
+      const result = await api.testProfile(credentials);
+      if (!isCurrent()) return;
+      const message = result.ok ? t('auth.connectionOk', { count: result.problemCount ?? 0 })
+        : t('auth.connectionFailed', { error: result.error || t('common.error') });
+      setTestResult({ target, ok: result.ok, message });
+      if (result.ok) toast.success(message); else toast.error(message);
+    } catch (error) {
+      if (!isCurrent()) return;
+      const message = t('auth.connectionFailed', { error: error instanceof Error ? error.message : String(error) });
+      setTestResult({ target, ok: false, message });
+      toast.error(message);
     } finally {
-      setTestingTarget(null);
+      if (isCurrent()) setTestingTarget(null);
     }
   };
 
-  const handleTestFormCredentials = async () => {
-    if (!apiKey.trim() || !apiSecret.trim()) {
-      if (editingName) {
-        await handleTestSavedProfile(editingName);
-        return;
-      }
-      toast.warning(`${t('auth.apiKey')} & ${t('auth.apiSecret')} ${t('common.required')}`);
+  const handleTestForm = () => {
+    if (!apiKey.trim() || (!editingName && !apiSecret.trim())) {
+      toast.warning(`${t('auth.apiKey')} & ${t('auth.apiSecret')}: ${t('common.required')}`);
       return;
     }
-    setTestingTarget('__form__');
-    setTestResult(null);
-    try {
-      const res = await api.testProfile({
-        apiKey: apiKey.trim(),
-        apiSecret: apiSecret.trim(),
-        apiUrl: apiUrl.trim() || DEFAULT_API_URL,
-      });
-      if (res.ok) {
-        const msg = t('auth.connectionOk', { count: res.problemCount ?? 0 });
-        setTestResult({ target: '__form__', ok: true, message: msg });
-        toast.success(msg);
-      } else {
-        const msg = t('auth.connectionFailed', { error: res.error || 'Unknown error' });
-        setTestResult({ target: '__form__', ok: false, message: msg });
-        toast.error(msg);
-      }
-    } catch (err) {
-      const msg = t('auth.connectionFailed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      setTestResult({ target: '__form__', ok: false, message: msg });
-      toast.error(msg);
-    } finally {
-      setTestingTarget(null);
-    }
+    void testCredentials('__form__', { name: editingName || undefined, apiKey: apiKey.trim(),
+      apiSecret: apiSecret.trim() || undefined, apiUrl: apiUrl.trim() || DEFAULT_API_URL });
   };
 
   const handleBrowseFolder = async () => {
-    const picked = await api.pickFolder(dirInput || undefined);
-    if (picked) {
-      setDirInput(picked);
+    if (browseBusyRef.current || configBusyRef.current) return;
+    const revision = dirRevisionRef.current;
+    browseBusyRef.current = true;
+    setBrowsing(true);
+    try {
+      const picked = await api.pickFolder(dirInput || undefined);
+      if (picked && mountedRef.current && revision === dirRevisionRef.current) {
+        dirRevisionRef.current += 1;
+        setDirInput(picked);
+      }
+    } catch (error) {
+      if (mountedRef.current && revision === dirRevisionRef.current) toast.error(error instanceof Error ? error.message : String(error));
+    } finally {
+      browseBusyRef.current = false;
+      if (mountedRef.current) setBrowsing(false);
     }
   };
 
-  const handleSaveConfig = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSaveConfig = async (event: React.FormEvent) => {
+    event.preventDefault();
+    if (configBusyRef.current || browseBusyRef.current) return;
+    const initialWorkspace = workspaceRef.current;
+    configBusyRef.current = true;
     setSavingConfig(true);
     try {
-      const res = await api.updateConfig({
-        workspaceDir: dirInput.trim() || undefined,
-        defaultLang: locale,
-      });
-      setWorkspaceDir(res.workspaceDir);
+      const result = await api.updateConfig({ workspaceDir: dirInput.trim() || undefined });
+      if (!mountedRef.current || workspaceRef.current !== initialWorkspace) return;
+      setWorkspaceDir(result.workspaceDir);
       toast.success(t('common.saved'));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+    } catch (error) {
+      if (mountedRef.current) toast.error(error instanceof Error ? error.message : String(error));
     } finally {
-      setSavingConfig(false);
+      configBusyRef.current = false;
+      if (mountedRef.current) setSavingConfig(false);
     }
   };
 
-  return (
-    <div className="space-y-6">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2.5 text-slate-900 dark:text-white">
-            <KeyRound className="w-6 h-6 text-indigo-500" />
-            {t('auth.title')}
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-            {t('auth.howToGetKeys')}
-          </p>
-        </div>
+  const resultNotice = (target: string) => testResult?.target === target && <p role="status"
+    className={cn('mt-3 text-sm', testResult.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400')}>{testResult.message}</p>;
+  const updateBusy = ['checking', 'downloading', 'installing'].includes(updateState.status);
+  const downloadPercent = Math.max(0, Math.min(100, Math.round(updateState.progress?.percent ?? 0)));
 
-        <button
-          type="button"
-          onClick={() => void api.openExternal('https://polygon.codeforces.com/settings')}
-          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 shadow-sm dark:shadow-none transition-colors"
-        >
-          <ExternalLink className="w-4 h-4 text-indigo-500" />
-          <span>Polygon API Keys</span>
+  return (
+    <div className="page-shell">
+      <div className="page-header">
+        <div><h1 className="page-title">{t('nav.settings')}</h1><p className="page-subtitle">{t('auth.title')}</p></div>
+        <button type="button" onClick={() => void api.openExternal('https://polygon.codeforces.com/settings')} className="btn">
+          <ExternalLink className="h-4 w-4" />{t('auth.apiKey')}
         </button>
       </div>
 
-      {/* Security Info Pill Banner */}
-      <div className="rounded-2xl border border-emerald-200 dark:border-emerald-500/30 bg-emerald-50/70 dark:bg-emerald-500/10 px-5 py-3.5 flex items-center gap-3 text-sm text-emerald-900 dark:text-emerald-200">
-        <Lock className="w-5 h-5 text-emerald-600 dark:text-emerald-400 shrink-0" />
-        <span className="leading-relaxed">{t('auth.secretHint')}</span>
-      </div>
+      <div className="grid items-start gap-5 xl:grid-cols-[minmax(0,1.15fr)_minmax(320px,0.85fr)]">
+        <div className="space-y-5">
+          <section className="panel overflow-hidden">
+            <div className="panel-header"><h2 className="panel-title">{t('auth.profiles')} <span className="text-muted ml-2 font-mono text-xs">{profiles.length}</span></h2>
+              <button type="button" disabled={busyTarget !== null || refreshingProfiles} onClick={() => void handleRefreshProfiles()} className="btn btn-ghost btn-icon btn-sm"
+                aria-label={t('common.refresh')} title={t('common.refresh')}><RefreshCw className={cn('h-4 w-4', refreshingProfiles && 'animate-spin')} /></button></div>
+            {profiles.length === 0 ? <div className="p-6"><p className="font-medium">{t('auth.noProfile')}</p><p className="text-muted mt-1">{t('auth.addFirstProfile')}</p></div>
+              : profiles.map((profile) => <div key={profile.name} className="border-b border-[var(--border)] px-4 py-3 last:border-b-0">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2"><span className="truncate font-medium">{profile.name}</span>
+                      {profile.name === activeProfile && <Badge tone="sky">{t('auth.activeProfile')}</Badge>}</div>
+                    <p className="text-muted mt-1 truncate font-mono text-xs" title={profile.apiUrl}>{profile.apiUrl || DEFAULT_API_URL}</p>
+                  </div>
+                  <div className="toolbar gap-1">
+                    {busyTarget === profile.name && <DualRingSpinner size="sm" />}
+                    {profile.name !== activeProfile && <button type="button" disabled={busyTarget !== null} onClick={() => void handleActivateProfile(profile.name)} className="btn btn-sm">{t('auth.setActive')}</button>}
+                    <button type="button" disabled={busyTarget !== null || testingTarget === profile.name} onClick={() => void testCredentials(profile.name, { name: profile.name })}
+                      className="btn btn-ghost btn-icon btn-sm" title={t('auth.testConnection')} aria-label={`${t('auth.testConnection')}: ${profile.name}`}>
+                      {testingTarget === profile.name ? <DualRingSpinner size="sm" /> : <Wifi className="h-4 w-4" />}</button>
+                    <button type="button" disabled={busyTarget !== null} onClick={() => editProfile(profile)} className="btn btn-ghost btn-sm">{t('common.edit')}</button>
+                    <button type="button" disabled={busyTarget !== null} onClick={() => setDeleteTarget(profile.name)} className="btn btn-ghost btn-icon btn-sm"
+                      title={t('auth.deleteProfile')} aria-label={`${t('auth.deleteProfile')}: ${profile.name}`}><Trash2 className="h-4 w-4" /></button>
+                  </div>
+                </div>
+                {resultNotice(profile.name)}
+              </div>)}
+          </section>
 
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left Column: Saved Profiles + App Preferences */}
-        <div className="lg:col-span-7 space-y-6">
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none overflow-hidden">
-            <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-              <div className="flex items-center gap-2.5">
-                <ShieldCheck className="w-5 h-5 text-emerald-500" />
-                <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                  {t('auth.profiles')}
-                </h2>
-                <Badge tone="neutral">{profiles.length}</Badge>
+          <section className="panel">
+            <div className="panel-header"><h2 className="panel-title">{t('nav.workspace')}</h2></div>
+            <form onSubmit={handleSaveConfig} className="panel-body space-y-4">
+              <div><label htmlFor="settings-directory" className="field-label">{t('workspace.directory')}</label>
+                <div className="flex items-center gap-2">
+                  <input id="settings-directory" value={dirInput} disabled={savingConfig} onChange={(event) => { dirRevisionRef.current += 1; setDirInput(event.target.value); }}
+                    placeholder={t('workspace.directoryPlaceholder')} className="input font-mono" />
+                  {isDesktop && <button type="button" disabled={browsing || savingConfig} onClick={() => void handleBrowseFolder()} className="btn btn-icon"
+                    title={t('desktop.browseFolder')} aria-label={t('desktop.browseFolder')}>{browsing ? <DualRingSpinner size="sm" /> : <FolderSearch className="h-4 w-4" />}</button>}
+                  {isDesktop && dirInput && <button type="button" onClick={() => void api.openPath(dirInput)} className="btn btn-icon"
+                    title={t('desktop.openInExplorer')} aria-label={t('desktop.openInExplorer')}><ExternalLink className="h-4 w-4" /></button>}
+                </div>
               </div>
-              <button
-                type="button"
-                onClick={() => void refreshProfiles()}
-                className="p-2 rounded-lg text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white hover:bg-slate-100 dark:hover:bg-slate-800"
-                title={t('common.refresh')}
-              >
-                <RefreshCw className="w-4 h-4" />
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div className="min-w-[180px]"><label htmlFor="settings-language" className="field-label">{t('app.language')}</label>
+                  <select id="settings-language" value={locale} onChange={(event) => setLocale(event.target.value as typeof locale)} className="select">
+                    {locales.map((item) => <option key={item.code} value={item.code}>{item.nativeName}</option>)}
+                  </select></div>
+                <button type="submit" disabled={savingConfig || browsing} className="btn btn-primary">
+                  {savingConfig && <DualRingSpinner size="sm" />}{savingConfig ? t('common.saving') : t('common.save')}</button>
+              </div>
+            </form>
+          </section>
+
+          <section className="panel">
+            <div className="panel-header"><h2 className="panel-title">{t('updater.title')}</h2><span className="text-muted font-mono text-xs">v{updateState.currentVersion || appVersion}</span></div>
+            <div className="panel-body space-y-3">
+              {updateState.isPortable !== undefined && <p className="text-muted text-xs">{updateState.isPortable ? t('updater.portableMode') : t('updater.installerMode')}</p>}
+              <div className="toolbar">
+                <button type="button" disabled={updateBusy} onClick={() => void checkForUpdates()} className="btn">
+                  <RefreshCw className={cn('h-4 w-4', updateState.status === 'checking' && 'animate-spin')} />{t('updater.checkForUpdates')}</button>
+                <button type="button" onClick={() => setUpdateModalOpen(true)} className="btn btn-ghost">{t('common.view')}</button>
+                {updateState.status === 'available' && <button type="button" onClick={() => void downloadUpdate()} className="btn btn-primary"><Download className="h-4 w-4" />{t('updater.downloadNow')}</button>}
+                {updateState.status === 'downloaded' && <button type="button" onClick={() => void installUpdate()} className="btn btn-primary">{t('updater.installAndRestart')}</button>}
+              </div>
+              {updateState.status === 'checking' && <p className="text-muted text-sm" role="status">{t('updater.checking')}</p>}
+              {updateState.status === 'up-to-date' && <p className="text-muted text-sm" role="status">{t('updater.upToDate', { version: updateState.currentVersion || appVersion })}</p>}
+              {updateState.status === 'available' && <p className="text-accent text-sm">{t('updater.available', { version: updateState.latestVersion || '' })}</p>}
+              {updateState.status === 'downloading' && <div className="space-y-2" role="status">
+                <div className="text-muted flex flex-wrap items-center justify-between gap-2 text-xs"><span className="inline-flex items-center gap-2"><DualRingSpinner size="sm" />{t('updater.downloading', { percent: downloadPercent })}</span>
+                  {updateState.progress && <span className="font-mono tabular-nums">{formatBytes(updateState.progress.transferred)} / {formatBytes(updateState.progress.total)}
+                    {updateState.progress.bytesPerSecond ? ` · ${formatBytes(updateState.progress.bytesPerSecond)}/s` : ''}</span>}</div>
+                <div role="progressbar" aria-label={t('updater.downloadNow')} aria-valuemin={0} aria-valuemax={100} aria-valuenow={downloadPercent} className="progress-track">
+                  <div className="progress-fill" style={{ width: `${downloadPercent}%` }} /></div>
+              </div>}
+              {updateState.status === 'downloaded' && <p className="text-muted text-sm">{t('updater.downloaded', { version: updateState.latestVersion || '' })}</p>}
+              {updateState.status === 'installing' && <p role="status" className="text-muted text-sm">{t('updater.installing')}</p>}
+              {updateState.status === 'error' && updateState.error && <p role="alert" className="text-sm text-rose-700 dark:text-rose-400">{t('updater.checkFailed', { error: updateState.error })}</p>}
+            </div>
+          </section>
+          <section className="panel" aria-labelledby="settings-advanced-title">
+            <div className="panel-header"><h2 id="settings-advanced-title" className="panel-title">{t('settings.advanced')}</h2></div>
+            <div className="panel-body space-y-2">
+              <button type="button" onClick={() => setActiveTab('playground')} className="btn">
+                <Terminal className="h-4 w-4" />{t('nav.apiPlayground')}
               </button>
+              <p className="text-muted text-sm">{t('api.subtitle')}</p>
             </div>
-
-            {profiles.length === 0 ? (
-              <div className="p-10 text-center">
-                <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center mx-auto mb-3">
-                  <KeyRound className="w-6 h-6 text-slate-400" />
-                </div>
-                <div className="text-base font-semibold text-slate-800 dark:text-slate-200">
-                  {t('auth.noProfile')}
-                </div>
-                <div className="text-sm text-slate-500 dark:text-slate-400 mt-1">
-                  {t('auth.addFirstProfile')}
-                </div>
-              </div>
-            ) : (
-              <div className="divide-y divide-slate-200 dark:divide-slate-800">
-                {profiles.map((p) => {
-                  const isActive = p.name === activeProfile;
-                  const isTesting = testingTarget === p.name;
-                  return (
-                    <div
-                      key={p.name}
-                      className={cn(
-                        'p-5 space-y-3 transition-colors',
-                        isActive && 'bg-indigo-50/50 dark:bg-indigo-500/10'
-                      )}
-                    >
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="min-w-0 space-y-1">
-                          <div className="flex items-center gap-2.5 flex-wrap">
-                            <span className="font-bold text-base text-slate-900 dark:text-white">
-                              {p.name}
-                            </span>
-                            {isActive && <Badge tone="emerald">{t('auth.activeProfile')}</Badge>}
-                          </div>
-                          <div className="text-sm font-mono text-slate-600 dark:text-slate-300 break-all">
-                            Key: {p.apiKey} &middot; Secret: {p.secretMasked}
-                          </div>
-                          <div className="text-xs font-mono text-slate-500 dark:text-slate-400 truncate">
-                            {p.apiUrl}
-                          </div>
-                        </div>
-
-                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                          {!isActive && (
-                            <button
-                              type="button"
-                              onClick={() => void handleActivateProfile(p.name)}
-                              className="px-3.5 py-2 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white"
-                            >
-                              {t('auth.setActive')}
-                            </button>
-                          )}
-                          <button
-                            type="button"
-                            disabled={isTesting}
-                            onClick={() => void handleTestSavedProfile(p.name)}
-                            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                          >
-                            <Wifi className="w-4 h-4 text-emerald-500" />
-                            <span>
-                              {isTesting ? t('auth.testingConnection') : t('auth.testConnection')}
-                            </span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleEditProfile(p)}
-                            className="px-3.5 py-2 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                          >
-                            {t('common.edit')}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void handleDeleteProfile(p.name)}
-                            className="p-2 rounded-xl text-rose-500 hover:bg-rose-500/10"
-                            title={t('auth.deleteProfile')}
-                          >
-                            <Trash2 className="w-4 h-4" />
-                          </button>
-                        </div>
-                      </div>
-
-                      {testResult && testResult.target === p.name && (
-                        <div
-                          className={cn(
-                            'p-3 rounded-xl border text-sm flex items-center gap-2',
-                            testResult.ok
-                              ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                              : 'border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/15 text-rose-800 dark:text-rose-200'
-                          )}
-                        >
-                          {testResult.ok ? (
-                            <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          ) : (
-                            <XCircle className="w-4 h-4 shrink-0" />
-                          )}
-                          <span>{testResult.message}</span>
-                        </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Workspace Directory & UI Language Card */}
-          <form
-            onSubmit={handleSaveConfig}
-            className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-5"
-          >
-            <h2 className="text-base font-semibold flex items-center gap-2 text-slate-900 dark:text-white">
-              <FolderOpen className="w-5 h-5 text-indigo-500" />
-              {t('workspace.directory')} &amp; {t('app.language')}
-            </h2>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
-                {t('workspace.directory')}
-              </label>
-              <div className="flex flex-wrap items-center gap-2.5">
-                <input
-                  type="text"
-                  value={dirInput}
-                  onChange={(e) => setDirInput(e.target.value)}
-                  placeholder={t('workspace.directoryPlaceholder')}
-                  className="flex-1 min-w-[220px] h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-                />
-                {isDesktop && (
-                  <>
-                    <button
-                      type="button"
-                      onClick={() => void handleBrowseFolder()}
-                      className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                    >
-                      <FolderSearch className="w-4 h-4 text-indigo-500" />
-                      <span>{t('desktop.browseFolder')}</span>
-                    </button>
-                    {dirInput && (
-                      <button
-                        type="button"
-                        onClick={() => void api.openPath(dirInput)}
-                        className="inline-flex items-center justify-center h-10 w-10 rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        title={t('desktop.openInExplorer')}
-                      >
-                        <ExternalLink className="w-4 h-4" />
-                      </button>
-                    )}
-                  </>
-                )}
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-2">
-                {t('app.languageSwitcher')}
-              </label>
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-                {locales.map((item) => (
-                  <button
-                    key={item.code}
-                    type="button"
-                    onClick={() => setLocale(item.code as UiLocale, true)}
-                    className={cn(
-                      'px-3.5 py-2.5 text-sm font-medium rounded-xl border text-left transition-colors flex items-center gap-2',
-                      locale === item.code
-                        ? 'border-indigo-500 bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 font-semibold'
-                        : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200'
-                    )}
-                  >
-                    <span className="font-mono text-xs font-bold px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">
-                      {item.shortLabel}
-                    </span>
-                    <span className="truncate">{item.nativeName}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={savingConfig}
-                className="px-5 py-2.5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition-colors"
-              >
-                {savingConfig ? t('common.saving') : t('common.save')}
-              </button>
-            </div>
-          </form>
-
-          {/* Software Update Card */}
-          <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div className="flex items-center gap-2.5">
-                <ArrowUpCircle className="w-5 h-5 text-indigo-500" />
-                <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-white">
-                    {t.raw('updater.title')}
-                  </h2>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">
-                    {t.raw('updater.currentVersion')}:{' '}
-                    <span className="font-mono font-semibold text-slate-800 dark:text-slate-200">
-                      v{updateState.currentVersion || appVersion}
-                    </span>
-                    {updateState.isPortable !== undefined && (
-                      <span className="ml-2">
-                        &middot;{' '}
-                        {updateState.isPortable
-                          ? t.raw('updater.portableMode')
-                          : t.raw('updater.installerMode')}
-                      </span>
-                    )}
-                  </p>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={
-                    updateState.status === 'checking' ||
-                    updateState.status === 'downloading' ||
-                    updateState.status === 'installing'
-                  }
-                  onClick={() => void checkForUpdates()}
-                  className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-                >
-                  <RefreshCw
-                    className={cn(
-                      'w-4 h-4 text-indigo-500',
-                      updateState.status === 'checking' && 'animate-spin'
-                    )}
-                  />
-                  <span>
-                    {updateState.status === 'checking'
-                      ? t.raw('updater.checking')
-                      : t.raw('updater.checkForUpdates')}
-                  </span>
-                </button>
-
-                {updateState.status === 'available' && (
-                  <button
-                    type="button"
-                    onClick={() => void downloadUpdate()}
-                    className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm"
-                  >
-                    <Download className="w-4 h-4" />
-                    <span>{t.raw('updater.downloadNow')}</span>
-                  </button>
-                )}
-
-                {updateState.status === 'downloaded' && (
-                  <button
-                    type="button"
-                    onClick={() => void installUpdate()}
-                    className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm"
-                  >
-                    <ArrowUpCircle className="w-4 h-4" />
-                    <span>{t.raw('updater.installAndRestart')}</span>
-                  </button>
-                )}
-              </div>
-            </div>
-
-            {updateState.status === 'up-to-date' && (
-              <div className="p-3.5 rounded-xl border border-emerald-200 dark:border-emerald-500/35 bg-emerald-50 dark:bg-emerald-500/10 flex items-center gap-2.5 text-sm text-emerald-800 dark:text-emerald-200">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                <span>
-                  {t.raw('updater.upToDate', {
-                    version: updateState.currentVersion || appVersion,
-                  })}
-                </span>
-              </div>
-            )}
-
-            {updateState.status === 'available' && (
-              <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50 dark:bg-indigo-500/10 flex flex-wrap items-center justify-between gap-2 text-sm text-indigo-800 dark:text-indigo-200">
-                <span className="font-semibold">
-                  {t.raw('updater.available', { version: updateState.latestVersion || '' })}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setUpdateModalOpen(true)}
-                  className="text-xs font-semibold text-indigo-600 dark:text-indigo-300 hover:underline"
-                >
-                  {t.raw('updater.releaseNotes')}
-                </button>
-              </div>
-            )}
-
-            {updateState.status === 'downloading' && (
-              <div className="p-3.5 rounded-xl border border-indigo-200 dark:border-indigo-500/35 bg-indigo-50 dark:bg-indigo-500/10 space-y-2">
-                <div className="flex items-center justify-between text-sm font-semibold text-indigo-800 dark:text-indigo-200">
-                  <span className="inline-flex items-center gap-2">
-                    <DualRingSpinner size="sm" />
-                    <span>
-                      {t.raw('updater.downloading', {
-                        percent: Math.round(updateState.progress?.percent ?? 0),
-                      })}
-                    </span>
-                  </span>
-                  {updateState.progress && (
-                    <span className="font-mono text-xs">
-                      {formatBytes(updateState.progress.transferred)} /{' '}
-                      {formatBytes(updateState.progress.total)}
-                    </span>
-                  )}
-                </div>
-                <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
-                  <div
-                    className="h-full rounded-full bg-gradient-to-r from-indigo-500 to-emerald-500 transition-all duration-200"
-                    style={{
-                      width: `${Math.min(100, Math.round(updateState.progress?.percent ?? 0))}%`,
-                    }}
-                  />
-                </div>
-              </div>
-            )}
-
-            {updateState.status === 'downloaded' && (
-              <div className="p-3.5 rounded-xl border border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 flex items-center gap-2.5 text-sm text-emerald-800 dark:text-emerald-200 font-semibold">
-                <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0" />
-                <span>
-                  {t.raw('updater.downloaded', { version: updateState.latestVersion || '' })}
-                </span>
-              </div>
-            )}
-
-            {updateState.status === 'error' && updateState.error && (
-              <div className="p-3.5 rounded-xl border border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/15 flex items-center gap-2.5 text-sm text-rose-800 dark:text-rose-200">
-                <XCircle className="w-4 h-4 text-rose-500 shrink-0" />
-                <span className="break-words">
-                  {t.raw('updater.checkFailed', { error: updateState.error })}
-                </span>
-              </div>
-            )}
-          </div>
+          </section>
         </div>
 
-        {/* Right Column: Sticky Add / Edit Profile Form */}
-        <div className="lg:col-span-5">
-          <form
-            onSubmit={handleSaveProfile}
-            className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-4 sticky top-6"
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-base font-semibold flex items-center gap-2 text-slate-900 dark:text-white">
-                <Plus className="w-5 h-5 text-indigo-500" />
-                {editingName ? `${t('auth.editProfile')}: ${editingName}` : t('auth.addProfile')}
-              </h2>
-              {editingName && (
-                <button
-                  type="button"
-                  onClick={resetForm}
-                  className="text-sm text-indigo-600 dark:text-indigo-400 hover:underline font-medium"
-                >
-                  {t('common.cancel')}
-                </button>
-              )}
+        <form onSubmit={handleSaveProfile} className="panel xl:sticky xl:top-0">
+          <div className="panel-header"><h2 className="panel-title">{editingName ? t('auth.editProfile') : t('auth.addProfile')}</h2>
+            {editingName && <button type="button" disabled={busyTarget !== null} onClick={resetForm} className="btn btn-ghost btn-sm">{t('common.cancel')}</button>}</div>
+          <fieldset disabled={busyTarget !== null} className="panel-body min-w-0 space-y-4">
+            <p className="text-muted text-sm">{t('auth.howToGetKeys')}</p>
+            <div><label htmlFor="profile-name" className="field-label">{t('auth.profileName')}</label>
+              <input id="profile-name" required value={name} disabled={Boolean(editingName)} onChange={(event) => changeForm(() => setName(event.target.value))}
+                placeholder={t('auth.profileNamePlaceholder')} className="input" autoComplete="off" /></div>
+            <div><label htmlFor="profile-key" className="field-label">{t('auth.apiKey')}</label>
+              <input id="profile-key" required value={apiKey} onChange={(event) => changeForm(() => setApiKey(event.target.value))}
+                placeholder={t('auth.apiKeyPlaceholder')} className="input font-mono" autoComplete="off" spellCheck={false} /></div>
+            <div><label htmlFor="profile-secret" className="field-label">{t('auth.apiSecret')}{editingName && <span className="text-muted ml-2 text-xs font-normal">{t('common.optional')}</span>}</label>
+              <div className="relative"><input id="profile-secret" type={showSecret ? 'text' : 'password'} required={!editingName} value={apiSecret}
+                onChange={(event) => changeForm(() => setApiSecret(event.target.value))} placeholder={editingName ? t('common.optional') : t('auth.apiSecretPlaceholder')}
+                className="input pr-9 font-mono" autoComplete="new-password" spellCheck={false} />
+                <button type="button" onClick={() => setShowSecret((previous) => !previous)} aria-label={t('auth.apiSecret')} aria-pressed={showSecret}
+                  className="btn btn-ghost btn-icon absolute right-0 top-0">{showSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}</button></div>
             </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
-                {t('auth.profileName')}
-              </label>
-              <input
-                type="text"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                disabled={Boolean(editingName)}
-                placeholder={t('auth.profileNamePlaceholder')}
-                className="w-full h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 disabled:opacity-60"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
-                {t('auth.apiKey')}
-              </label>
-              <input
-                type="text"
-                value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
-                placeholder={t('auth.apiKeyPlaceholder')}
-                className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-              />
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
-                {t('auth.apiSecret')}
-                {editingName && (
-                  <span className="ml-1.5 text-xs font-normal text-slate-500 dark:text-slate-400">
-                    ({t('common.optional')})
-                  </span>
-                )}
-              </label>
-              <div className="relative">
-                <input
-                  type={showSecret ? 'text' : 'password'}
-                  value={apiSecret}
-                  onChange={(e) => setApiSecret(e.target.value)}
-                  placeholder={
-                    editingName
-                      ? 'Leave blank to keep existing secret'
-                      : t('auth.apiSecretPlaceholder')
-                  }
-                  className="w-full h-10 pl-3.5 pr-11 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-                />
-                <button
-                  type="button"
-                  onClick={() => setShowSecret((s) => !s)}
-                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                >
-                  {showSecret ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
-                </button>
-              </div>
-            </div>
-
-            <div>
-              <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
-                {t('auth.apiUrl')}
-              </label>
-              <input
-                type="url"
-                value={apiUrl}
-                onChange={(e) => setApiUrl(e.target.value)}
-                placeholder={t('auth.apiUrlPlaceholder')}
-                className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-              />
-            </div>
-
-            <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200 cursor-pointer pt-1">
-              <input
-                type="checkbox"
-                checked={setActive}
-                onChange={(e) => setSetActive(e.target.checked)}
-                className="w-4 h-4 rounded border-slate-300 dark:border-slate-700 text-indigo-600 focus:ring-indigo-500"
-              />
-              <span>{t('auth.setActive')}</span>
-            </label>
-
-            {testResult && testResult.target === '__form__' && (
-              <div
-                className={cn(
-                  'p-3.5 rounded-xl border text-sm flex items-center gap-2.5',
-                  testResult.ok
-                    ? 'border-emerald-300 dark:border-emerald-500/40 bg-emerald-50 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-200'
-                    : 'border-rose-300 dark:border-rose-500/40 bg-rose-50 dark:bg-rose-500/15 text-rose-800 dark:text-rose-200'
-                )}
-              >
-                {testResult.ok ? (
-                  <CheckCircle2 className="w-5 h-5 shrink-0" />
-                ) : (
-                  <XCircle className="w-5 h-5 shrink-0" />
-                )}
-                <span>{testResult.message}</span>
-              </div>
-            )}
-
-            <div className="flex items-center gap-2.5 pt-2">
-              <button
-                type="button"
-                disabled={testingTarget === '__form__'}
-                onClick={() => void handleTestFormCredentials()}
-                className="inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50"
-              >
-                <Wifi className="w-4 h-4 text-emerald-500" />
-                <span>
-                  {testingTarget === '__form__'
-                    ? t('auth.testingConnection')
-                    : t('auth.testConnection')}
-                </span>
-              </button>
-              <button
-                type="submit"
-                disabled={saving}
-                className="flex-1 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 shadow-sm"
-              >
-                {saving ? t('common.saving') : t('common.save')}
-              </button>
-            </div>
-          </form>
-        </div>
+            <div><label htmlFor="profile-url" className="field-label">{t('auth.apiUrl')}</label>
+              <input id="profile-url" type="url" value={apiUrl} onChange={(event) => changeForm(() => setApiUrl(event.target.value))}
+                placeholder={t('auth.apiUrlPlaceholder')} className="input font-mono" spellCheck={false} /></div>
+            <label className="flex cursor-pointer items-center gap-2 text-sm"><input type="checkbox" checked={makeActive}
+              onChange={(event) => setMakeActive(event.target.checked)} className="h-3.5 w-3.5" />{t('auth.setActive')}</label>
+            <p className="text-muted text-xs leading-5">{t('auth.secretHint')}</p>
+            {resultNotice('__form__')}
+          </fieldset>
+          <div className="panel-footer justify-end">
+            <button type="button" disabled={busyTarget !== null || testingTarget === '__form__'} onClick={handleTestForm} className="btn">
+              {testingTarget === '__form__' ? <DualRingSpinner size="sm" /> : <Wifi className="h-4 w-4" />}{t('auth.testConnection')}</button>
+            <button type="submit" disabled={busyTarget !== null} className="btn btn-primary">
+              {busyTarget === '__form__' && <DualRingSpinner size="sm" />}{busyTarget === '__form__' ? t('common.saving') : t('common.save')}</button>
+          </div>
+        </form>
       </div>
+
+      <Modal open={deleteTarget !== null} onClose={() => { if (!busyTarget) setDeleteTarget(null); }} title={t('auth.deleteProfile')} size="sm"
+        footer={<><button type="button" disabled={busyTarget !== null} onClick={() => setDeleteTarget(null)} className="btn" data-autofocus>{t('common.cancel')}</button>
+          <button type="button" disabled={busyTarget !== null} onClick={() => void handleDeleteProfile()} className="btn btn-danger">
+            {busyTarget !== null && <DualRingSpinner size="sm" />}{t('common.delete')}</button></>}>
+        <p>{t('auth.deleteProfileConfirm', { name: deleteTarget || '' })}</p>
+      </Modal>
     </div>
   );
 }

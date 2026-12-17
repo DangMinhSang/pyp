@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   CheckSquare,
@@ -31,31 +31,71 @@ import type { PolygonTest, PolygonTestGroup } from '../types/polygon';
 type TestsSubTab = 'tests' | 'script' | 'groups';
 type IoViewMode = 'input' | 'answer' | 'split';
 
+export function buildTestInputParams(manual: boolean, input: string): { testInput?: string } {
+  return manual ? { testInput: input } : {};
+}
+
 const CARD_CLS =
-  'rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none';
+  'rounded-lg border border-neutral-200 dark:border-neutral-700/80 bg-white dark:bg-neutral-900';
 const INPUT_CLS =
-  'w-full h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 transition-colors';
+  'w-full h-10 px-3.5 text-sm rounded-md border border-neutral-300 dark:border-neutral-700 bg-neutral-50 dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-neutral-500/40 focus:border-neutral-500 transition-colors';
 
 export function TestsGroupsView() {
+  const { activeProfile, activeProblemId } = useApp();
+  const [testset, setTestset] = useState('tests');
+  return (
+    <TestsGroupsPanel
+      key={JSON.stringify([activeProfile, activeProblemId, testset])}
+      testset={testset}
+      setTestset={setTestset}
+    />
+  );
+}
+
+function TestsGroupsPanel({ testset, setTestset }: {
+  testset: string;
+  setTestset: (value: string) => void;
+}) {
   const {
     activeProblemId,
+    activeProfile,
     activeProblemBundle,
     problemPrefetchState,
-    updateProblemCache,
-    toast,
+    updateProblemCache: updateCache,
+    toast: appToast,
   } = useApp();
   const { t } = useI18n();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const toast = useMemo(() => ({
+    success: (...args: Parameters<typeof appToast.success>) => {
+      if (mountedRef.current) appToast.success(...args);
+    },
+    error: (...args: Parameters<typeof appToast.error>) => {
+      if (mountedRef.current) appToast.error(...args);
+    },
+    warning: (...args: Parameters<typeof appToast.warning>) => {
+      if (mountedRef.current) appToast.warning(...args);
+    },
+  }), [appToast]);
+  const updateProblemCache = useCallback<typeof updateCache>((id, patch) => {
+    if (mountedRef.current) updateCache(id, patch);
+  }, [updateCache]);
+  const callPolygon = useCallback(<T,>(method: string, params: Record<string, unknown>) =>
+    api.callPolygon<T>(method, params, activeProfile ?? undefined), [activeProfile]);
 
   const [subTab, setSubTab] = useState<TestsSubTab>('tests');
-  const [testset, setTestset] = useState('tests');
   const [loading, setLoading] = useState(false);
 
   const [tests, setTests] = useState<PolygonTest[]>(
-    () => activeProblemBundle?.tests ?? []
+    () => testset === 'tests' ? activeProblemBundle?.tests ?? [] : []
   );
-  const [script, setScript] = useState(() => activeProblemBundle?.script ?? '');
+  const [script, setScript] = useState(() => testset === 'tests' ? activeProblemBundle?.script ?? '' : '');
   const [groups, setGroups] = useState<PolygonTestGroup[]>(
-    () => activeProblemBundle?.testGroups ?? []
+    () => testset === 'tests' ? activeProblemBundle?.testGroups ?? [] : []
   );
   const [groupsEnabled, setGroupsEnabled] = useState(() =>
     Boolean(
@@ -124,6 +164,16 @@ export function TestsGroupsView() {
   const [grpDependencies, setGrpDependencies] = useState('');
   const [savingGroup, setSavingGroup] = useState(false);
 
+  const loadSeqRef = useRef(0);
+  const testEditSeqRef = useRef(0);
+  const groupEditSeqRef = useRef(0);
+  const scriptDirtyRef = useRef(false);
+  const scriptValueRef = useRef(script);
+  scriptValueRef.current = script;
+  const savingRef = useRef(new Set<string>());
+  const [testManual, setTestManual] = useState(true);
+  const [loadingTestInput, setLoadingTestInput] = useState(false);
+  const [testInputError, setTestInputError] = useState(false);
   const fallbackFetchedKeyRef = useRef<string | null>(null);
   const ioReqSeqRef = useRef(0);
 
@@ -133,7 +183,7 @@ export function TestsGroupsView() {
   );
 
   const refreshSampleTestsCache = useCallback(
-    async (testList: PolygonTest[]) => {
+    async (testList: PolygonTest[], loadSequence: number) => {
       if (!activeProblemId || !isDefaultTestset) return;
       const samples = testList.filter((item) => item.useInStatements).slice(0, 8);
       if (samples.length === 0) {
@@ -142,70 +192,64 @@ export function TestsGroupsView() {
       }
       const resolved = await Promise.all(
         samples.map(async (tst) => {
-          let input = tst.inputForStatement || tst.inputForStatements || tst.input || '';
-          let output = tst.outputForStatement || tst.outputForStatements || '';
+          const input = tst.inputForStatement ?? tst.inputForStatements ?? tst.input;
+          const output = tst.outputForStatement ?? tst.outputForStatements;
           const [inRes, outRes] = await Promise.allSettled([
-            input
-              ? Promise.resolve(input)
-              : api.callPolygon<string>('problem.testInput', {
-                  problemId: activeProblemId,
-                  testset: 'tests',
-                  testIndex: tst.index,
-                }),
-            output
-              ? Promise.resolve(output)
-              : api.callPolygon<string>('problem.testAnswer', {
-                  problemId: activeProblemId,
-                  testset: 'tests',
-                  testIndex: tst.index,
-                }),
+            input ?? callPolygon<string>('problem.testInput', {
+              problemId: activeProblemId,
+              testset: 'tests',
+              testIndex: tst.index,
+            }),
+            output ?? callPolygon<string>('problem.testAnswer', {
+              problemId: activeProblemId,
+              testset: 'tests',
+              testIndex: tst.index,
+            }),
           ]);
-          if (inRes.status === 'fulfilled' && typeof inRes.value === 'string') {
-            input = inRes.value;
-          }
-          if (outRes.status === 'fulfilled' && typeof outRes.value === 'string') {
-            output = outRes.value;
-          }
-          return { index: tst.index, input, output };
+          return {
+            index: tst.index,
+            input: inRes.status === 'fulfilled' && typeof inRes.value === 'string' ? inRes.value : '',
+            output: outRes.status === 'fulfilled' && typeof outRes.value === 'string' ? outRes.value : '',
+          };
         })
       );
+      if (!mountedRef.current || loadSeqRef.current !== loadSequence) return;
       updateProblemCache(activeProblemId, { sampleTests: resolved });
     },
-    [activeProblemId, isDefaultTestset, updateProblemCache]
+    [activeProblemId, callPolygon, isDefaultTestset, updateProblemCache]
   );
 
   const loadAll = useCallback(
     async (options?: { refreshSamples?: boolean }) => {
-      if (!activeProblemId) return;
+      if (!activeProblemId || !mountedRef.current) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
         const [testsRes, scriptRes, groupsRes] = await Promise.all([
-          api
-            .callPolygon<PolygonTest[]>('problem.tests', {
+          callPolygon<PolygonTest[]>('problem.tests', {
               problemId: activeProblemId,
               testset,
             })
             .catch(() => []),
-          api
-            .callPolygon<string>('problem.script', {
+          callPolygon<string>('problem.script', {
               problemId: activeProblemId,
               testset,
             })
             .catch(() => ''),
-          api
-            .callPolygon<PolygonTestGroup[]>('problem.viewTestGroup', {
+          callPolygon<PolygonTestGroup[]>('problem.viewTestGroup', {
               problemId: activeProblemId,
               testset,
             })
             .catch(() => []),
         ]);
 
+        if (!mountedRef.current || loadSeqRef.current !== seq) return;
         const testList = Array.isArray(testsRes) ? testsRes : [];
         const nextScript = typeof scriptRes === 'string' ? scriptRes : '';
         const grpList = Array.isArray(groupsRes) ? groupsRes : [];
 
         setTests(testList);
-        setScript(nextScript);
+        if (!scriptDirtyRef.current) setScript(nextScript);
         setGroups(grpList);
         setGroupsEnabled(grpList.length > 0 || testList.some((x) => Boolean(x.group)));
         setPointsEnabled(testList.some((x) => x.points !== undefined && x.points !== null));
@@ -218,16 +262,16 @@ export function TestsGroupsView() {
             ...(options?.refreshSamples ? { sampleTests: undefined } : {}),
           });
           if (options?.refreshSamples) {
-            void refreshSampleTestsCache(testList);
+            void refreshSampleTestsCache(testList, seq);
           }
         }
       } catch (err) {
         toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
       }
     },
-    [activeProblemId, isDefaultTestset, refreshSampleTestsCache, testset, toast, updateProblemCache]
+    [activeProblemId, callPolygon, isDefaultTestset, refreshSampleTestsCache, testset, toast, updateProblemCache]
   );
 
   // Reset selections when switching problem
@@ -260,7 +304,7 @@ export function TestsGroupsView() {
 
   useEffect(() => {
     if (!isDefaultTestset) return;
-    if (activeProblemBundle?.script !== undefined) {
+    if (activeProblemBundle?.script !== undefined && !scriptDirtyRef.current) {
       setScript(activeProblemBundle.script);
     }
   }, [activeProblemId, activeProblemBundle?.script, isDefaultTestset]);
@@ -278,7 +322,7 @@ export function TestsGroupsView() {
 
   // Fallback fetch ONLY when data isn't cached (or custom testset) AND not already prefetching
   useEffect(() => {
-    if (!activeProblemId) return;
+    if (!activeProblemId || !mountedRef.current) return;
     const key = `${activeProblemId}:${testset}`;
     if (!isDefaultTestset) {
       if (fallbackFetchedKeyRef.current !== key) {
@@ -313,11 +357,12 @@ export function TestsGroupsView() {
 
   const handleToggleGroups = async (enabled: boolean) => {
     try {
-      await api.callPolygon('problem.enableGroups', {
+      await callPolygon('problem.enableGroups', {
         problemId: activeProblemId,
         testset,
         enable: enabled,
       });
+      if (!mountedRef.current) return;
       setGroupsEnabled(enabled);
       toast.success(
         `${t('tests.groupsEnabled')}: ${enabled ? t('common.enabled') : t('common.disabled')}`
@@ -330,10 +375,11 @@ export function TestsGroupsView() {
 
   const handleTogglePoints = async (enabled: boolean) => {
     try {
-      await api.callPolygon('problem.enablePoints', {
+      await callPolygon('problem.enablePoints', {
         problemId: activeProblemId,
         enable: enabled,
       });
+      if (!mountedRef.current) return;
       setPointsEnabled(enabled);
       toast.success(
         `${t('tests.pointsEnabled')}: ${enabled ? t('common.enabled') : t('common.disabled')}`
@@ -344,34 +390,39 @@ export function TestsGroupsView() {
   };
 
   const handleSaveScript = async () => {
+    if (savingRef.current.has('script')) return;
+    savingRef.current.add('script');
+    const source = script;
     setSavingScript(true);
     try {
-      await api.callPolygon('problem.saveScript', {
+      await callPolygon('problem.saveScript', {
         problemId: activeProblemId,
         testset,
-        source: script,
+        source,
       });
+      if (!mountedRef.current) return;
+      if (scriptValueRef.current === source) scriptDirtyRef.current = false;
       if (isDefaultTestset) {
-        updateProblemCache(activeProblemId, { script, sampleTests: undefined });
+        updateProblemCache(activeProblemId, { script: source, sampleTests: undefined });
       }
       toast.success(t('tests.scriptSaved'));
       await loadAll({ refreshSamples: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
+      savingRef.current.delete('script');
       setSavingScript(false);
     }
   };
 
   const fetchIoPair = (index: number, reqSeq: number) => {
-    api
-      .callPolygon<string>('problem.testInput', {
+    callPolygon<string>('problem.testInput', {
         problemId: activeProblemId,
         testset,
         testIndex: index,
       })
       .then((data) => {
-        if (ioReqSeqRef.current !== reqSeq) return;
+        if (!mountedRef.current || ioReqSeqRef.current !== reqSeq) return;
         setIoModal((prev) => ({
           ...prev,
           inputContent: typeof data === 'string' ? data : String(data ?? ''),
@@ -380,7 +431,7 @@ export function TestsGroupsView() {
         }));
       })
       .catch((err) => {
-        if (ioReqSeqRef.current !== reqSeq) return;
+        if (!mountedRef.current || ioReqSeqRef.current !== reqSeq) return;
         setIoModal((prev) => ({
           ...prev,
           inputContent: '',
@@ -389,14 +440,13 @@ export function TestsGroupsView() {
         }));
       });
 
-    api
-      .callPolygon<string>('problem.testAnswer', {
+    callPolygon<string>('problem.testAnswer', {
         problemId: activeProblemId,
         testset,
         testIndex: index,
       })
       .then((data) => {
-        if (ioReqSeqRef.current !== reqSeq) return;
+        if (!mountedRef.current || ioReqSeqRef.current !== reqSeq) return;
         setIoModal((prev) => ({
           ...prev,
           answerContent: typeof data === 'string' ? data : String(data ?? ''),
@@ -405,7 +455,7 @@ export function TestsGroupsView() {
         }));
       })
       .catch((err) => {
-        if (ioReqSeqRef.current !== reqSeq) return;
+        if (!mountedRef.current || ioReqSeqRef.current !== reqSeq) return;
         setIoModal((prev) => ({
           ...prev,
           answerContent: '',
@@ -444,6 +494,11 @@ export function TestsGroupsView() {
   };
 
   const openAddTest = () => {
+    testEditSeqRef.current++;
+    setTestManual(true);
+    setLoadingTestInput(false);
+    setTestInputError(false);
+    setSavingTest(false);
     const nextIdx = tests.reduce((m, item) => Math.max(m, item.index), 0) + 1;
     setTestIndex(nextIdx);
     setTestInput('');
@@ -458,82 +513,103 @@ export function TestsGroupsView() {
   };
 
   const openEditTest = async (tst: PolygonTest) => {
+    const seq = ++testEditSeqRef.current;
+    setTestManual(tst.manual !== false);
+    setLoadingTestInput(false);
+    setTestInputError(false);
+    setSavingTest(false);
     setTestIndex(tst.index);
     setTestInput(tst.input || '');
     setTestGroup(tst.group || '');
     setTestPoints(tst.points !== undefined ? String(tst.points) : '');
     setTestDescription(tst.description || '');
     setUseInStatements(Boolean(tst.useInStatements));
-    setInputForStatements(tst.inputForStatement || tst.inputForStatements || '');
-    setOutputForStatements(tst.outputForStatement || tst.outputForStatements || '');
+    setInputForStatements(tst.inputForStatement ?? tst.inputForStatements ?? '');
+    setOutputForStatements(tst.outputForStatement ?? tst.outputForStatements ?? '');
     setVerifyStatements(Boolean(tst.verifyInputOutputForStatements));
     setTestModalOpen(true);
 
-    if (!tst.input && tst.manual) {
+    if (tst.input === undefined && tst.manual !== false) {
+      setLoadingTestInput(true);
       try {
-        const fetched = await api.callPolygon<string>('problem.testInput', {
+        const fetched = await callPolygon<string>('problem.testInput', {
           problemId: activeProblemId,
           testset,
           testIndex: tst.index,
         });
-        if (typeof fetched === 'string') setTestInput(fetched);
-      } catch {
-        // ignore
+        if (!mountedRef.current || testEditSeqRef.current !== seq) return;
+        setTestInput(typeof fetched === 'string' ? fetched : String(fetched ?? ''));
+      } catch (err) {
+        if (!mountedRef.current || testEditSeqRef.current !== seq) return;
+        setTestInputError(true);
+        toast.error(err instanceof Error ? err.message : String(err));
+      } finally {
+        if (mountedRef.current && testEditSeqRef.current === seq) setLoadingTestInput(false);
       }
     }
   };
 
   const handleSaveTest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loadingTestInput || testInputError || savingRef.current.has('test')) return;
+    savingRef.current.add('test');
+    const seq = testEditSeqRef.current;
     setSavingTest(true);
     try {
-      await api.callPolygon('problem.saveTest', {
+      await callPolygon('problem.saveTest', {
         problemId: activeProblemId,
         testset,
         testIndex,
-        testInput,
+        ...buildTestInputParams(testManual, testInput),
         testGroup: testGroup.trim() || undefined,
         testPoints: testPoints.trim() ? Number(testPoints) : undefined,
         testDescription: testDescription.trim() || undefined,
         testUseInStatements: useInStatements,
-        testInputForStatements: inputForStatements || undefined,
-        testOutputForStatements: outputForStatements || undefined,
+        testInputForStatements: inputForStatements,
+        testOutputForStatements: outputForStatements,
         verifyInputOutputForStatements: verifyStatements,
       });
+      if (!mountedRef.current) return;
       if (isDefaultTestset) {
         updateProblemCache(activeProblemId, { sampleTests: undefined });
       }
       toast.success(t('tests.testSaved', { index: testIndex }));
-      setTestModalOpen(false);
+      if (testEditSeqRef.current === seq) setTestModalOpen(false);
       await loadAll({ refreshSamples: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingTest(false);
+      savingRef.current.delete('test');
+      if (mountedRef.current && testEditSeqRef.current === seq) setSavingTest(false);
     }
   };
 
   const handleAssignGroup = async () => {
-    if (!assignGroupName.trim() || selectedTestIndices.length === 0) return;
+    if (!assignGroupName.trim() || selectedTestIndices.length === 0 || savingRef.current.has('assign')) return;
+    savingRef.current.add('assign');
     setAssigningGroup(true);
     try {
-      await api.callPolygon('problem.setTestGroup', {
+      await callPolygon('problem.setTestGroup', {
         problemId: activeProblemId,
         testset,
         testGroup: assignGroupName.trim(),
         testIndices: selectedTestIndices.join(','),
       });
+      if (!mountedRef.current) return;
       toast.success(t('common.saved'));
       setSelectedTestIndices([]);
       await loadAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setAssigningGroup(false);
+      savingRef.current.delete('assign');
+      if (mountedRef.current) setAssigningGroup(false);
     }
   };
 
   const openEditGroup = (grp?: PolygonTestGroup) => {
+    groupEditSeqRef.current++;
+    setSavingGroup(false);
     setGrpName(grp?.name ?? '');
     setGrpPointsPolicy((grp?.pointsPolicy as 'COMPLETE_GROUP' | 'EACH_TEST') || 'COMPLETE_GROUP');
     setGrpFeedbackPolicy(
@@ -546,9 +622,12 @@ export function TestsGroupsView() {
   const handleSaveGroup = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!grpName.trim()) return;
+    if (savingRef.current.has('group')) return;
+    savingRef.current.add('group');
+    const seq = groupEditSeqRef.current;
     setSavingGroup(true);
     try {
-      await api.callPolygon('problem.saveTestGroup', {
+      await callPolygon('problem.saveTestGroup', {
         problemId: activeProblemId,
         testset,
         group: grpName.trim(),
@@ -557,12 +636,13 @@ export function TestsGroupsView() {
         dependencies: grpDependencies.trim() || undefined,
       });
       toast.success(t('common.saved'));
-      setGroupModalOpen(false);
+      if (mountedRef.current && groupEditSeqRef.current === seq) setGroupModalOpen(false);
       await loadAll();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingGroup(false);
+      savingRef.current.delete('group');
+      if (mountedRef.current && groupEditSeqRef.current === seq) setSavingGroup(false);
     }
   };
 
@@ -600,12 +680,11 @@ export function TestsGroupsView() {
 
     if (isLoadingPane) {
       return (
-        <div className="py-16 px-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950 flex flex-col items-center justify-center gap-3 text-center">
+        <div className="py-16 px-4 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50 dark:bg-neutral-950 flex flex-col items-center justify-center gap-3 text-center">
           <div className="relative flex items-center justify-center w-11 h-11">
-            <span className="absolute inset-0 rounded-full border-4 border-indigo-500/20 border-t-indigo-500 animate-spin" />
-            <Loader2 className="w-5 h-5 text-indigo-500 animate-spin" />
+            <Loader2 className="w-5 h-5 text-neutral-500 animate-spin" />
           </div>
-          <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+          <div className="text-sm font-medium text-neutral-700 dark:text-neutral-200">
             {t('common.fetching')} ({label})
           </div>
         </div>
@@ -614,7 +693,7 @@ export function TestsGroupsView() {
 
     if (errMsg) {
       return (
-        <div className="p-5 rounded-xl border border-rose-500/35 bg-rose-500/10 space-y-3">
+        <div className="p-5 rounded-md border border-rose-500/35 bg-rose-500/10 space-y-3">
           <div className="flex items-start gap-3">
             <AlertTriangle className="w-5 h-5 text-rose-500 shrink-0 mt-0.5" />
             <div className="space-y-1 min-w-0">
@@ -629,7 +708,7 @@ export function TestsGroupsView() {
           <button
             type="button"
             onClick={retryIoFetch}
-            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-sm font-medium rounded-lg border border-rose-500/40 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
+            className="inline-flex items-center gap-1.5 h-9 px-3.5 text-sm font-medium rounded-lg border border-rose-500/40 bg-white dark:bg-neutral-900 text-rose-700 dark:text-rose-300 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition-colors"
           >
             <RefreshCw className="w-3.5 h-3.5" />
             <span>{t('common.reload')}</span>
@@ -640,7 +719,7 @@ export function TestsGroupsView() {
 
     if (content === '') {
       return (
-        <div className="p-6 rounded-xl border border-amber-500/35 bg-amber-500/10 flex items-start gap-3">
+        <div className="p-6 rounded-md border border-amber-500/35 bg-amber-500/10 flex items-start gap-3">
           <Info className="w-5 h-5 text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
           <div className="space-y-1">
             <div className="text-sm font-semibold text-amber-800 dark:text-amber-200">
@@ -672,22 +751,22 @@ export function TestsGroupsView() {
       {/* Header with Testset Selector */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 flex items-center gap-3">
-            <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25">
+          <h1 className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-50 flex items-center gap-3">
+            <span className="inline-flex items-center justify-center w-10 h-10 rounded-md bg-neutral-500/15 text-neutral-600 dark:text-neutral-400 border border-neutral-500/25">
               <ListChecks className="w-5 h-5" />
             </span>
             <span>{t('tests.title')}</span>
           </h1>
-          <div className="flex flex-wrap items-center gap-2.5 mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+          <div className="flex flex-wrap items-center gap-2.5 mt-1.5 text-sm text-neutral-600 dark:text-neutral-300">
+            <span className="font-mono font-semibold text-neutral-600 dark:text-neutral-400">
               Problem #{activeProblemId}
             </span>
-            <span className="text-slate-300 dark:text-slate-600">•</span>
+            <span className="text-neutral-300 dark:text-neutral-600">•</span>
             <span>{t('common.itemsCount', { count: tests.length })}</span>
             {groupsEnabled && <Badge tone="sky">{t('tests.groupsEnabled')}</Badge>}
             {pointsEnabled && <Badge tone="emerald">{t('tests.pointsEnabled')}</Badge>}
             {isPrefetchingThis && problemPrefetchState ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-neutral-500/15 border border-neutral-500/30 text-xs font-medium text-neutral-700 dark:text-neutral-300">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>
                   {t('problems.fetchingProblem', {
@@ -707,10 +786,10 @@ export function TestsGroupsView() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5">
-          <div className="flex items-center gap-2 px-3 h-10 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900">
+          <div className="flex items-center gap-2 px-3 h-10 rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900">
             <label
               htmlFor="testset-selector"
-              className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400"
+              className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400"
             >
               {t('tests.testset')}
             </label>
@@ -719,7 +798,7 @@ export function TestsGroupsView() {
               type="text"
               value={testset}
               onChange={(e) => setTestset(e.target.value)}
-              className="w-28 bg-transparent text-sm font-mono font-semibold text-slate-900 dark:text-slate-100 focus:outline-none"
+              className="w-28 bg-transparent text-sm font-mono font-semibold text-neutral-900 dark:text-neutral-100 focus:outline-none"
             />
           </div>
 
@@ -727,7 +806,7 @@ export function TestsGroupsView() {
             type="button"
             disabled={loading}
             onClick={() => void loadAll({ refreshSamples: true })}
-            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 transition-colors"
           >
             <RefreshCw className={cn('w-4 h-4', (loading || isPrefetchingThis) && 'animate-spin')} />
             <span>{t('common.refresh')}</span>
@@ -737,15 +816,15 @@ export function TestsGroupsView() {
 
       {/* Top Segmented Tabs + Contextual Action */}
       <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="inline-flex flex-wrap items-center gap-1 rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-900/90 p-1.5">
+        <div className="inline-flex flex-wrap items-center gap-1 rounded-lg border border-neutral-200 dark:border-neutral-700/80 bg-neutral-100 dark:bg-neutral-900/90 p-1.5">
           <button
             type="button"
             onClick={() => setSubTab('tests')}
             className={cn(
-              'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors',
+              'inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-colors',
               subTab === 'tests'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-800'
+                ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-neutral-800'
             )}
           >
             <ListChecks className="w-4 h-4" />
@@ -755,7 +834,7 @@ export function TestsGroupsView() {
                 'px-2 py-0.5 text-xs font-mono font-semibold rounded-md',
                 subTab === 'tests'
                   ? 'bg-white/20 text-white'
-                  : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  : 'bg-neutral-200/80 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300'
               )}
             >
               {tests.length}
@@ -766,10 +845,10 @@ export function TestsGroupsView() {
             type="button"
             onClick={() => setSubTab('script')}
             className={cn(
-              'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors',
+              'inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-colors',
               subTab === 'script'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-800'
+                ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-neutral-800'
             )}
           >
             <FileTerminal className="w-4 h-4" />
@@ -780,10 +859,10 @@ export function TestsGroupsView() {
             type="button"
             onClick={() => setSubTab('groups')}
             className={cn(
-              'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-medium transition-colors',
+              'inline-flex items-center gap-2 px-4 py-2 rounded-md text-sm font-medium transition-colors',
               subTab === 'groups'
-                ? 'bg-indigo-600 text-white shadow-sm'
-                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-slate-800'
+                ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white hover:bg-white/70 dark:hover:bg-neutral-800'
             )}
           >
             <Layers className="w-4 h-4" />
@@ -795,7 +874,7 @@ export function TestsGroupsView() {
                 'px-2 py-0.5 text-xs font-mono font-semibold rounded-md',
                 subTab === 'groups'
                   ? 'bg-white/20 text-white'
-                  : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300'
+                  : 'bg-neutral-200/80 dark:bg-neutral-800 text-neutral-700 dark:text-neutral-300'
               )}
             >
               {groups.length}
@@ -807,7 +886,7 @@ export function TestsGroupsView() {
           <button
             type="button"
             onClick={openAddTest}
-            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
+            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>{t('tests.addTest')}</span>
@@ -818,7 +897,7 @@ export function TestsGroupsView() {
           <button
             type="button"
             onClick={() => openEditGroup()}
-            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
+            className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 transition-colors"
           >
             <Plus className="w-4 h-4" />
             <span>{t('tests.addGroup')}</span>
@@ -834,11 +913,10 @@ export function TestsGroupsView() {
           )}
         >
           <div className="relative flex items-center justify-center w-14 h-14">
-            <span className="absolute inset-0 rounded-full border-4 border-indigo-500/20 border-t-indigo-500 animate-spin" />
-            <Loader2 className="w-6 h-6 text-indigo-500 animate-spin" />
+            <Loader2 className="w-6 h-6 text-neutral-500 animate-spin" />
           </div>
           <div className="space-y-1">
-            <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <div className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
               {isPrefetchingThis && problemPrefetchState
                 ? t('problems.fetchingProblem', {
                     id: activeProblemId,
@@ -847,14 +925,14 @@ export function TestsGroupsView() {
                   })
                 : t('common.fetching')}
             </div>
-            <p className="text-sm text-slate-500 dark:text-slate-400 font-mono">
+            <p className="text-sm text-neutral-500 dark:text-neutral-400 font-mono">
               Problem #{activeProblemId} • {testset}
             </p>
           </div>
           {isPrefetchingThis && problemPrefetchState && problemPrefetchState.totalCount > 0 && (
-            <div className="w-full max-w-xs h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+            <div className="w-full max-w-xs h-2 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
               <div
-                className="h-full bg-indigo-500 transition-all duration-300 rounded-full"
+                className="h-full bg-neutral-500 transition-all duration-300 rounded-full"
                 style={{
                   width: `${Math.min(
                     100,
@@ -874,14 +952,14 @@ export function TestsGroupsView() {
             <div className="space-y-4">
               {/* Bulk Assign Bar */}
               {selectedTestIndices.length > 0 && (
-                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-2xl border border-indigo-500/40 bg-indigo-500/10 dark:bg-indigo-500/15">
-                  <div className="flex items-center gap-2.5 text-sm font-semibold text-indigo-800 dark:text-indigo-200">
-                    <CheckSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg border border-neutral-500/40 bg-neutral-500/10 dark:bg-neutral-500/15">
+                  <div className="flex items-center gap-2.5 text-sm font-semibold text-neutral-800 dark:text-neutral-200">
+                    <CheckSquare className="w-4 h-4 text-neutral-600 dark:text-neutral-400" />
                     <span>{selectedTestIndices.length} selected</span>
                     <button
                       type="button"
                       onClick={() => setSelectedTestIndices([])}
-                      className="p-1 rounded-lg hover:bg-indigo-500/20 text-indigo-700 dark:text-indigo-300 transition-colors"
+                      className="p-1 rounded-lg hover:bg-neutral-500/20 text-neutral-700 dark:text-neutral-300 transition-colors"
                       title={t('common.cancel')}
                     >
                       <X className="w-4 h-4" />
@@ -893,13 +971,13 @@ export function TestsGroupsView() {
                       value={assignGroupName}
                       onChange={(e) => setAssignGroupName(e.target.value)}
                       placeholder={t('tests.groupName')}
-                      className="w-40 h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                      className="w-40 h-9 px-3 text-sm font-mono rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-500/40"
                     />
                     <button
                       type="button"
                       disabled={assigningGroup || !assignGroupName.trim()}
                       onClick={() => void handleAssignGroup()}
-                      className="inline-flex items-center gap-1.5 h-9 px-4 text-sm font-semibold rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition-colors"
+                      className="inline-flex items-center gap-1.5 h-9 px-4 text-sm font-semibold rounded-lg bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors"
                     >
                       {assigningGroup && <Loader2 className="w-4 h-4 animate-spin" />}
                       <span>{t('tests.assignGroup')}</span>
@@ -912,14 +990,14 @@ export function TestsGroupsView() {
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      <tr className="border-b border-neutral-200 dark:border-neutral-700/80 bg-neutral-50 dark:bg-neutral-800/70 text-xs font-semibold uppercase tracking-wider text-neutral-600 dark:text-neutral-300">
                         <th className="py-3.5 px-4 w-10">
                           <input
                             type="checkbox"
                             checked={allSelected}
                             onChange={toggleSelectAll}
                             aria-label="Select all tests"
-                            className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                            className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                           />
                         </th>
                         <th className="py-3.5 px-4">{t('tests.testIndex')}</th>
@@ -931,12 +1009,12 @@ export function TestsGroupsView() {
                         <th className="py-3.5 px-4 text-right">{t('common.actions')}</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
                       {tests.length === 0 ? (
                         <tr>
                           <td
                             colSpan={6}
-                            className="py-14 text-center text-sm text-slate-500 dark:text-slate-400"
+                            className="py-14 text-center text-sm text-neutral-500 dark:text-neutral-400"
                           >
                             {t('tests.noTests', { testset })}
                           </td>
@@ -945,17 +1023,17 @@ export function TestsGroupsView() {
                         tests.map((tst) => (
                           <tr
                             key={tst.index}
-                            className="hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 transition-colors"
+                            className="hover:bg-neutral-50/50 dark:hover:bg-neutral-800/60 transition-colors"
                           >
                             <td className="py-3.5 px-4">
                               <input
                                 type="checkbox"
                                 checked={selectedTestIndices.includes(tst.index)}
                                 onChange={() => toggleSelectTest(tst.index)}
-                                className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                                className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                               />
                             </td>
-                            <td className="py-3.5 px-4 font-mono font-bold text-slate-900 dark:text-slate-100">
+                            <td className="py-3.5 px-4 font-mono font-semibold text-neutral-900 dark:text-neutral-100">
                               <div className="flex items-center gap-2">
                                 <span>#{tst.index}</span>
                                 {tst.useInStatements && (
@@ -977,11 +1055,11 @@ export function TestsGroupsView() {
                                   <Badge tone="emerald">{tst.points} pts</Badge>
                                 )}
                                 {!tst.group && tst.points === undefined && (
-                                  <span className="text-slate-400 dark:text-slate-500">—</span>
+                                  <span className="text-neutral-400 dark:text-neutral-500">—</span>
                                 )}
                               </div>
                             </td>
-                            <td className="py-3.5 px-4 font-mono text-sm text-slate-600 dark:text-slate-300 max-w-md truncate">
+                            <td className="py-3.5 px-4 font-mono text-sm text-neutral-600 dark:text-neutral-300 max-w-md truncate">
                               {tst.description || tst.scriptLine || '—'}
                             </td>
                             <td className="py-3.5 px-4 text-right">
@@ -989,7 +1067,7 @@ export function TestsGroupsView() {
                                 <button
                                   type="button"
                                   onClick={() => openIoModal(tst.index, 'input')}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
                                   title={t('tests.viewInput')}
                                 >
                                   <Eye className="w-3.5 h-3.5 text-sky-500" />
@@ -998,7 +1076,7 @@ export function TestsGroupsView() {
                                 <button
                                   type="button"
                                   onClick={() => openIoModal(tst.index, 'answer')}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
                                   title={t('tests.viewAnswer')}
                                 >
                                   <Eye className="w-3.5 h-3.5 text-emerald-500" />
@@ -1007,15 +1085,15 @@ export function TestsGroupsView() {
                                 <button
                                   type="button"
                                   onClick={() => openIoModal(tst.index, 'split')}
-                                  className="p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                  className="p-2 rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
                                   title={`${t('tests.input')} / ${t('tests.answer')}`}
                                 >
-                                  <Columns2 className="w-3.5 h-3.5 text-indigo-500" />
+                                  <Columns2 className="w-3.5 h-3.5 text-neutral-500" />
                                 </button>
                                 <button
                                   type="button"
                                   onClick={() => void openEditTest(tst)}
-                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
                                 >
                                   <Edit3 className="w-3.5 h-3.5" />
                                   <span>{t('common.edit')}</span>
@@ -1037,8 +1115,8 @@ export function TestsGroupsView() {
             <div className={cn(CARD_CLS, 'p-6 space-y-4')}>
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2">
-                    <FileTerminal className="w-5 h-5 text-indigo-500" />
+                  <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2">
+                    <FileTerminal className="w-5 h-5 text-neutral-500" />
                     <span>
                       {t('tests.script')} ({testset})
                     </span>
@@ -1048,7 +1126,7 @@ export function TestsGroupsView() {
                   type="button"
                   disabled={savingScript}
                   onClick={() => void handleSaveScript()}
-                  className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                  className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors"
                 >
                   {savingScript ? (
                     <Loader2 className="w-4 h-4 animate-spin" />
@@ -1060,7 +1138,7 @@ export function TestsGroupsView() {
               </div>
               <CodeEditor
                 value={script}
-                onChange={setScript}
+                onChange={(value) => { scriptDirtyRef.current = true; setScript(value); }}
                 placeholder={t('tests.scriptPlaceholder')}
                 label={`script (${testset})`}
                 minHeight="460px"
@@ -1077,14 +1155,14 @@ export function TestsGroupsView() {
                 <label
                   className={cn(
                     CARD_CLS,
-                    'p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-indigo-400/70 transition-colors'
+                    'p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-neutral-400/70 transition-colors'
                   )}
                 >
                   <div className="space-y-1">
-                    <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
                       {t('tests.groupsEnabled')}
                     </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                    <div className="text-xs text-neutral-500 dark:text-neutral-400 font-mono">
                       {t('tests.testset')}: {testset}
                     </div>
                   </div>
@@ -1096,7 +1174,7 @@ export function TestsGroupsView() {
                       type="checkbox"
                       checked={groupsEnabled}
                       onChange={(e) => void handleToggleGroups(e.target.checked)}
-                      className="h-5 w-5 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                      className="h-5 w-5 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                     />
                   </div>
                 </label>
@@ -1104,14 +1182,14 @@ export function TestsGroupsView() {
                 <label
                   className={cn(
                     CARD_CLS,
-                    'p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-indigo-400/70 transition-colors'
+                    'p-5 flex items-center justify-between gap-4 cursor-pointer hover:border-neutral-400/70 transition-colors'
                   )}
                 >
                   <div className="space-y-1">
-                    <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+                    <div className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
                       {t('tests.pointsEnabled')}
                     </div>
-                    <div className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                    <div className="text-xs text-neutral-500 dark:text-neutral-400 font-mono">
                       Problem #{activeProblemId}
                     </div>
                   </div>
@@ -1123,7 +1201,7 @@ export function TestsGroupsView() {
                       type="checkbox"
                       checked={pointsEnabled}
                       onChange={(e) => void handleTogglePoints(e.target.checked)}
-                      className="h-5 w-5 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                      className="h-5 w-5 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                     />
                   </div>
                 </label>
@@ -1134,7 +1212,7 @@ export function TestsGroupsView() {
                 <div className="overflow-x-auto">
                   <table className="w-full text-left text-sm">
                     <thead>
-                      <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                      <tr className="border-b border-neutral-200 dark:border-neutral-700/80 bg-neutral-50 dark:bg-neutral-800/70 text-xs font-semibold uppercase tracking-wider text-neutral-600 dark:text-neutral-300">
                         <th className="py-3.5 px-4">{t('tests.groupName')}</th>
                         <th className="py-3.5 px-4">{t('tests.pointsPolicy')}</th>
                         <th className="py-3.5 px-4">{t('tests.feedbackPolicy')}</th>
@@ -1142,12 +1220,12 @@ export function TestsGroupsView() {
                         <th className="py-3.5 px-4 text-right">{t('common.actions')}</th>
                       </tr>
                     </thead>
-                    <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+                    <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
                       {groups.length === 0 ? (
                         <tr>
                           <td
                             colSpan={5}
-                            className="py-14 text-center text-sm text-slate-500 dark:text-slate-400"
+                            className="py-14 text-center text-sm text-neutral-500 dark:text-neutral-400"
                           >
                             {t('common.empty')}
                           </td>
@@ -1156,25 +1234,25 @@ export function TestsGroupsView() {
                         groups.map((grp) => (
                           <tr
                             key={grp.name}
-                            className="hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 transition-colors"
+                            className="hover:bg-neutral-50/50 dark:hover:bg-neutral-800/60 transition-colors"
                           >
-                            <td className="py-3.5 px-4 font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                            <td className="py-3.5 px-4 font-mono font-semibold text-neutral-600 dark:text-neutral-400">
                               {grp.name}
                             </td>
                             <td className="py-3.5 px-4">
-                              <Badge tone="indigo">{grp.pointsPolicy || '—'}</Badge>
+                              <Badge tone="neutral">{grp.pointsPolicy || '—'}</Badge>
                             </td>
                             <td className="py-3.5 px-4">
                               <Badge tone="sky">{grp.feedbackPolicy || '—'}</Badge>
                             </td>
-                            <td className="py-3.5 px-4 font-mono text-slate-600 dark:text-slate-300">
+                            <td className="py-3.5 px-4 font-mono text-neutral-600 dark:text-neutral-300">
                               {(grp.dependencies ?? []).join(', ') || '—'}
                             </td>
                             <td className="py-3.5 px-4 text-right">
                               <button
                                 type="button"
                                 onClick={() => openEditGroup(grp)}
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-700 transition-colors"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-sm font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-800 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-700 transition-colors"
                               >
                                 <Edit3 className="w-3.5 h-3.5" />
                                 <span>{t('common.edit')}</span>
@@ -1195,7 +1273,7 @@ export function TestsGroupsView() {
       {/* View Test Input / Output (Answer) Modal */}
       <Modal
         open={ioModal.open}
-        onClose={() => setIoModal((prev) => ({ ...prev, open: false }))}
+        onClose={() => { ioReqSeqRef.current++; setIoModal((prev) => ({ ...prev, open: false })); }}
         title={`Test #${ioModal.index} — ${t('tests.input')} & ${t('tests.answer')}`}
         subtitle={`${t('tests.testset')}: ${testset}`}
         size="xl"
@@ -1210,7 +1288,7 @@ export function TestsGroupsView() {
                   `test_${ioModal.index}.in`
                 )
               }
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               <Download className="w-4 h-4 text-sky-500" />
               <span>.in</span>
@@ -1224,7 +1302,7 @@ export function TestsGroupsView() {
                   `test_${ioModal.index}.ans`
                 )
               }
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               <Download className="w-4 h-4 text-emerald-500" />
               <span>.ans</span>
@@ -1232,7 +1310,7 @@ export function TestsGroupsView() {
             <button
               type="button"
               onClick={() => setIoModal((prev) => ({ ...prev, open: false }))}
-              className="h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm transition-colors"
+              className="h-10 px-5 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 transition-colors"
             >
               {t('common.close')}
             </button>
@@ -1242,15 +1320,15 @@ export function TestsGroupsView() {
         <div className="space-y-4">
           {/* Input | Output (Answer) | Split Toggle */}
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="inline-flex items-center gap-1 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-950 p-1">
+            <div className="inline-flex items-center gap-1 rounded-md border border-neutral-200 dark:border-neutral-700/80 bg-neutral-100 dark:bg-neutral-950 p-1">
               <button
                 type="button"
                 onClick={() => setIoModal((prev) => ({ ...prev, activeView: 'input' }))}
                 className={cn(
                   'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-colors',
                   ioModal.activeView === 'input'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
                 )}
               >
                 <span>{t('tests.input')}</span>
@@ -1262,8 +1340,8 @@ export function TestsGroupsView() {
                 className={cn(
                   'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-colors',
                   ioModal.activeView === 'answer'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
                 )}
               >
                 <span>{t('tests.answer')}</span>
@@ -1278,8 +1356,8 @@ export function TestsGroupsView() {
                 className={cn(
                   'inline-flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-sm font-semibold transition-colors',
                   ioModal.activeView === 'split'
-                    ? 'bg-indigo-600 text-white shadow-sm'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                    : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
                 )}
               >
                 <Columns2 className="w-3.5 h-3.5" />
@@ -1291,7 +1369,7 @@ export function TestsGroupsView() {
               type="button"
               onClick={retryIoFetch}
               disabled={ioModal.inputLoading || ioModal.answerLoading}
-              className="inline-flex items-center gap-1.5 h-9 px-3 text-sm font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-1.5 h-9 px-3 text-sm font-medium rounded-lg border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 transition-colors"
             >
               <RefreshCw
                 className={cn(
@@ -1319,23 +1397,24 @@ export function TestsGroupsView() {
       {/* Add / Edit Manual Test Modal */}
       <Modal
         open={testModalOpen}
-        onClose={() => setTestModalOpen(false)}
+        onClose={() => { if (!savingTest) { testEditSeqRef.current++; setTestModalOpen(false); } }}
         title={`${t('tests.editTest')} #${testIndex}`}
         size="xl"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setTestModalOpen(false)}
-              className="h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              disabled={savingTest}
+              onClick={() => { testEditSeqRef.current++; setTestModalOpen(false); }}
+              className="h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               {t('common.cancel')}
             </button>
             <button
               type="submit"
               form="save-test-form"
-              disabled={savingTest}
-              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+              disabled={savingTest || loadingTestInput || testInputError}
+              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors"
             >
               {savingTest ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1350,7 +1429,7 @@ export function TestsGroupsView() {
         <form id="save-test-form" onSubmit={handleSaveTest} className="space-y-5">
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
                 {t('tests.testIndex')}
               </label>
               <input
@@ -1362,7 +1441,7 @@ export function TestsGroupsView() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
                 {t('tests.group')}
               </label>
               <input
@@ -1374,7 +1453,7 @@ export function TestsGroupsView() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
                 {t('tests.points')}
               </label>
               <input
@@ -1387,7 +1466,7 @@ export function TestsGroupsView() {
               />
             </div>
             <div>
-              <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+              <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
                 {t('tests.description')}
               </label>
               <input
@@ -1400,31 +1479,33 @@ export function TestsGroupsView() {
             </div>
           </div>
 
+          {!testManual && <p className="text-sm text-neutral-600 dark:text-neutral-400">{t.raw('tests.generatedInputHint')}</p>}
           <CodeEditor
             value={testInput}
             onChange={setTestInput}
+            readOnly={!testManual || loadingTestInput || testInputError}
             label={t('tests.input')}
             minHeight="220px"
             className="[&_textarea]:text-sm [&_textarea]:leading-6"
           />
 
-          <div className="space-y-4 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-950/70">
+          <div className="space-y-4 p-4 rounded-md border border-neutral-200 dark:border-neutral-700/80 bg-neutral-50 dark:bg-neutral-950/70">
             <div className="flex flex-wrap gap-6">
-              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-neutral-700 dark:text-neutral-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={useInStatements}
                   onChange={(e) => setUseInStatements(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                  className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                 />
                 <span>{t('tests.useInStatements')}</span>
               </label>
-              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-slate-700 dark:text-slate-200 cursor-pointer">
+              <label className="inline-flex items-center gap-2.5 text-sm font-medium text-neutral-700 dark:text-neutral-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={verifyStatements}
                   onChange={(e) => setVerifyStatements(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                  className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
                 />
                 <span>{t('tests.verifyStatements')}</span>
               </label>
@@ -1433,25 +1514,25 @@ export function TestsGroupsView() {
             {useInStatements && (
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-1">
                 <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-600 dark:text-neutral-300 mb-1.5">
                     {t('tests.inputForStatements')} ({t('common.optional')})
                   </label>
                   <textarea
                     rows={4}
                     value={inputForStatements}
                     onChange={(e) => setInputForStatements(e.target.value)}
-                    className="w-full p-3 text-sm font-mono leading-relaxed rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="w-full p-3 text-sm font-mono leading-relaxed rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-500/40"
                   />
                 </div>
                 <div>
-                  <label className="block text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300 mb-1.5">
+                  <label className="block text-xs font-semibold uppercase tracking-wider text-neutral-600 dark:text-neutral-300 mb-1.5">
                     {t('tests.outputForStatements')} ({t('common.optional')})
                   </label>
                   <textarea
                     rows={4}
                     value={outputForStatements}
                     onChange={(e) => setOutputForStatements(e.target.value)}
-                    className="w-full p-3 text-sm font-mono leading-relaxed rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="w-full p-3 text-sm font-mono leading-relaxed rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100 focus:outline-none focus:ring-2 focus:ring-neutral-500/40"
                   />
                 </div>
               </div>
@@ -1463,15 +1544,16 @@ export function TestsGroupsView() {
       {/* Test Group Modal */}
       <Modal
         open={groupModalOpen}
-        onClose={() => setGroupModalOpen(false)}
+        onClose={() => { if (!savingGroup) { groupEditSeqRef.current++; setGroupModalOpen(false); } }}
         title={t('tests.addGroup')}
         size="md"
         footer={
           <>
             <button
               type="button"
-              onClick={() => setGroupModalOpen(false)}
-              className="h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              disabled={savingGroup}
+              onClick={() => { groupEditSeqRef.current++; setGroupModalOpen(false); }}
+              className="h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               {t('common.cancel')}
             </button>
@@ -1479,7 +1561,7 @@ export function TestsGroupsView() {
               type="submit"
               form="save-group-form"
               disabled={savingGroup}
-              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors"
             >
               {savingGroup ? (
                 <Loader2 className="w-4 h-4 animate-spin" />
@@ -1493,7 +1575,7 @@ export function TestsGroupsView() {
       >
         <form id="save-group-form" onSubmit={handleSaveGroup} className="space-y-4">
           <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+            <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
               {t('tests.groupName')}
             </label>
             <input
@@ -1505,7 +1587,7 @@ export function TestsGroupsView() {
             />
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+            <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
               {t('tests.pointsPolicy')}
             </label>
             <select
@@ -1520,7 +1602,7 @@ export function TestsGroupsView() {
             </select>
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+            <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
               {t('tests.feedbackPolicy')}
             </label>
             <select
@@ -1539,7 +1621,7 @@ export function TestsGroupsView() {
             </select>
           </div>
           <div>
-            <label className="block text-sm font-medium text-slate-700 dark:text-slate-200 mb-1.5">
+            <label className="block text-sm font-medium text-neutral-700 dark:text-neutral-200 mb-1.5">
               {t('tests.dependencies')}
             </label>
             <input

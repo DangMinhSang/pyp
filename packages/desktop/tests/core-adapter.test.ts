@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { PolygonClient } from '@pyp/core';
 import { createCoreAdapter } from '../src/core-adapter.js';
 import { createIpcHandlers } from '../src/ipc.js';
 import type { DesktopDialogApi, DesktopShellApi } from '../src/types.js';
@@ -15,6 +16,8 @@ async function makeTempDir(prefix: string): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop()!;
     await fs.rm(dir, { recursive: true, force: true });
@@ -155,5 +158,66 @@ describe('@pyp/desktop <-> @pyp/core real adapter integration', () => {
     await fs.utimes(configPath, bumpedTime, bumpedTime);
     const cAfterMtime = await core.createClient();
     expect(cAfterMtime).not.toBe(cAfterActivate);
+  });
+
+  it('invalidates same-size same-mtime credential edits and rejects externally deleted profiles', async () => {
+    const tmp = await makeTempDir('pyp-desktop-stale-profile-');
+    const configPath = path.join(tmp, 'config.json');
+    const core = createCoreAdapter(configPath);
+    await core.saveProfile({ name: 'p1', apiKey: 'KEY_ONE', apiSecret: 'SECRET_ONE', setActive: true });
+    await core.saveProfile({ name: 'p2', apiKey: 'KEY_TWO', apiSecret: 'SECRET_TWO' });
+    const cached = await core.createClient({ profile: 'p1' });
+    const stat = await fs.stat(configPath);
+    const original = await fs.readFile(configPath, 'utf8');
+    const changed = original.replace('KEY_ONE', 'KEY_NEW');
+    expect(Buffer.byteLength(changed)).toBe(Buffer.byteLength(original));
+    await fs.writeFile(configPath, changed);
+    await fs.utimes(configPath, stat.atime, stat.mtime);
+    expect(await core.createClient({ profile: 'p1' })).not.toBe(cached);
+    const config = JSON.parse(changed);
+    delete config.profiles.p1;
+    config.activeProfile = 'p2';
+    await fs.writeFile(configPath, JSON.stringify(config));
+    await expect(core.createClient({ profile: 'p1' })).rejects.toThrow(/not found/);
+    await expect(core.createClient({ profile: 'p2' })).resolves.toBeDefined();
+  });
+
+  it('separates default and explicit profile cache keys and refreshes environment credentials', async () => {
+    const tmp = await makeTempDir('pyp-desktop-env-profile-');
+    const core = createCoreAdapter(path.join(tmp, 'config.json'));
+    await core.saveProfile({ name: '__default__', apiKey: 'STORED_KEY', apiSecret: 'STORED_SECRET', setActive: true });
+    vi.stubEnv('POLYGON_API_KEY', 'ENV_KEY_ONE');
+    vi.stubEnv('POLYGON_API_SECRET', 'ENV_SECRET');
+    const automatic = await core.createClient();
+    const explicit = await core.createClient({ profile: '__default__' });
+    expect(explicit).not.toBe(automatic);
+    expect(await core.createClient()).toBe(automatic);
+    vi.stubEnv('POLYGON_API_KEY', 'ENV_KEY_TWO');
+    expect(await core.createClient()).not.toBe(automatic);
+    await core.deleteProfile('__default__');
+    await expect(core.createClient({ profile: '__default__' })).rejects.toThrow(/not found/);
+  });
+
+  it('publishes through real core export, preserving created and persisted IDs without network', async () => {
+    const tmp = await makeTempDir('pyp-desktop-real-publish-');
+    const dir = path.join(tmp, 'workspace');
+    const core = createCoreAdapter(path.join(tmp, 'config.json'));
+    await core.saveProfile({ name: 'p1', apiKey: 'KEY', apiSecret: 'SECRET', setActive: true });
+    const project = await core.initWorkspace(dir, { name: 'Starter', checker: 'integers', includeLibraries: false }) as { checker: string };
+    expect(project.checker).toBe('std::ncmp.cpp');
+    await expect(fs.stat(path.join(dir, 'testlib.h'))).rejects.toThrow();
+    const create = vi.spyOn(PolygonClient.prototype, 'problemCreate').mockResolvedValue({ id: 321 } as Awaited<ReturnType<PolygonClient['problemCreate']>>);
+    const update = vi.spyOn(PolygonClient.prototype, 'problemUpdateInfo').mockResolvedValue(undefined);
+    const network = vi.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('Unexpected network in desktop test'));
+    const client = await core.createClient({ profile: 'p1' });
+    const created = await core.publishWorkspace(client, dir, { create: true, sections: ['info'] });
+    expect(created).toMatchObject({ ok: true, created: true, problemId: 321 });
+    expect(created.steps).toEqual([expect.objectContaining({ section: 'info', status: 'ok' })]);
+    expect(await core.loadWorkspace(dir)).toMatchObject({ problemId: 321 });
+    const existing = await core.publishWorkspace(client, dir, { sections: ['info'] });
+    expect(existing).toMatchObject({ ok: true, created: false, problemId: 321 });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(network).not.toHaveBeenCalled();
   });
 });

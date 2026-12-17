@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { maskSecret, ProfileStore } from '../src/profiles.js';
 
 const tempDirs: string[] = [];
@@ -120,5 +120,69 @@ describe('ProfileStore & secret masking', () => {
 
     expect(() => store.saveProfile({ name: 'bad', apiKey: 'k' })).toThrow(/secret/i);
     expect(() => store.createClient(undefined, {}, {})).toThrow(/No active Polygon profile/i);
+  });
+
+  it('writes config atomically without leaving temp files and backs up corrupt JSON without wiping credentials', () => {
+    const configPath = makeTempConfigPath();
+    const configDir = path.dirname(configPath);
+    const store = new ProfileStore(configPath);
+
+    store.saveProfile({
+      name: 'prod',
+      apiKey: 'prod-key',
+      apiSecret: 'prod-secret-value',
+    });
+
+    const filesAfterSave = fs.readdirSync(configDir);
+    expect(filesAfterSave).toEqual(['config.json']);
+
+    // Simulate a corrupted config.json on disk
+    const corruptRaw = '{ "activeProfile": "prod", "profiles": { BROKEN JSON';
+    fs.writeFileSync(configPath, corruptRaw, 'utf8');
+
+    expect(() => store.load()).toThrow(/Corrupt PYP config/i);
+
+    // Original corrupt file must NOT be wiped and a .corrupt.<ts> backup must exist
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(corruptRaw);
+    const backups = fs.readdirSync(configDir).filter((f) => f.startsWith('config.json.corrupt.'));
+    expect(backups.length).toBe(1);
+    expect(fs.readFileSync(path.join(configDir, backups[0]), 'utf8')).toBe(corruptRaw);
+  });
+
+  it('refuses malformed profile objects without discarding credentials or overwriting original JSON', () => {
+    const configPath = makeTempConfigPath();
+    const store = new ProfileStore(configPath);
+    for (const profiles of [[], { broken: { apiKey: 'key', apiSecret: 42 } }, { broken: { name: 'other', apiKey: 'key', apiSecret: 'secret' } }]) {
+      const original = JSON.stringify({ profiles });
+      fs.writeFileSync(configPath, original);
+      expect(() => store.updateConfig({ defaultLang: 'vi' })).toThrow(/Corrupt PYP config/);
+      expect(() => store.save({ activeProfile: null, defaultLang: 'en', profiles: {} })).toThrow(/Corrupt PYP config/);
+      expect(fs.readFileSync(configPath, 'utf8')).toBe(original);
+    }
+  });
+
+  it('keeps original credentials and removes temporary files when atomic replacement fails', () => {
+    const configPath = makeTempConfigPath();
+    const store = new ProfileStore(configPath);
+    store.saveProfile({ name: 'main', apiKey: 'key', apiSecret: 'secret' });
+    const original = fs.readFileSync(configPath, 'utf8');
+    const rename = vi.spyOn(fs, 'renameSync').mockImplementation(() => { throw new Error('replacement failed'); });
+    try {
+      expect(() => store.saveProfile({ name: 'main', apiKey: 'changed-key' })).toThrow('replacement failed');
+    } finally {
+      rename.mockRestore();
+    }
+    expect(fs.readFileSync(configPath, 'utf8')).toBe(original);
+    expect(fs.readdirSync(path.dirname(configPath))).toEqual(['config.json']);
+  });
+
+  it('stores reserved object property names without prototype collisions', () => {
+    const store = new ProfileStore(makeTempConfigPath());
+    expect(store.getProfile('constructor')).toBeNull();
+    expect(store.getProfile('__proto__')).toBeNull();
+    store.saveProfile({ name: '__proto__', apiKey: 'key', apiSecret: 'secret' });
+    expect(store.getProfile('__proto__')?.apiSecret).toBe('secret');
+    expect(store.listProfiles().map((profile) => profile.name)).toEqual(['__proto__']);
+    expect(store.deleteProfile('__proto__')).toEqual({ deleted: true, activeProfile: null });
   });
 });

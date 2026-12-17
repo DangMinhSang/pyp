@@ -26,6 +26,7 @@ export const IPC_CHANNELS = {
   SAVE_WORKSPACE_RESOURCE: 'pyp:save-workspace-resource',
   PULL_WORKSPACE: 'pyp:pull-workspace',
   PUSH_WORKSPACE: 'pyp:push-workspace',
+  PUBLISH_WORKSPACE: 'pyp:publish-workspace',
 
   // Native OS Desktop Features
   PICK_FOLDER: 'pyp:pick-folder',
@@ -48,6 +49,9 @@ export const PREFETCH_PROGRESS_CHANNEL = 'pyp:polygon:prefetch-progress' as cons
 
 export type IpcChannelName = (typeof IPC_CHANNELS)[keyof typeof IPC_CHANNELS];
 
+const WINDOWS_ILLEGAL_CHARS_RE = /[<>:"|?*\x00-\x1f\x7f]/;
+const WINDOWS_RESERVED_DEVICE_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|$)/i;
+
 /**
  * Validates that a URL is safe to open externally (only http:// or https://).
  */
@@ -68,19 +72,33 @@ export function validateExternalUrl(rawUrl: string): string {
 }
 
 /**
- * Prevents path traversal when writing workspace resource files.
+ * Prevents path traversal, Windows illegal NTFS characters/ADS, and Windows
+ * reserved device names while allowing valid filenames containing interior `..`
+ * (e.g., `diagram..v2.png`).
  */
 export function sanitizeResourceFilename(rawName: string): string {
   if (typeof rawName !== 'string' || !rawName.trim()) {
     throw new Error('Resource filename must be a non-empty string');
   }
   const trimmed = rawName.trim();
-  const base = path.basename(trimmed.replace(/\\/g, '/'));
-  if (!base || base === '.' || base === '..' || base !== trimmed.replace(/^[/\\]+/, '').split(/[/\\]/).pop()) {
+  if (trimmed.includes('/') || trimmed.includes('\\')) {
+    throw new Error(`Resource filename must not contain path separators: ${rawName}`);
+  }
+  if (trimmed === '.' || trimmed === '..') {
     throw new Error(`Invalid resource filename: ${rawName}`);
   }
-  if (trimmed.includes('..') || trimmed.includes('/') || trimmed.includes('\\')) {
-    throw new Error(`Resource filename must not contain path separators or traversal: ${rawName}`);
+  if (WINDOWS_ILLEGAL_CHARS_RE.test(trimmed)) {
+    throw new Error(`Resource filename contains illegal characters: ${rawName}`);
+  }
+  if (/[. ]$/.test(trimmed)) {
+    throw new Error(`Resource filename must not end with a dot or space: ${rawName}`);
+  }
+  if (WINDOWS_RESERVED_DEVICE_RE.test(trimmed)) {
+    throw new Error(`Resource filename uses a reserved Windows device name: ${rawName}`);
+  }
+  const base = path.basename(trimmed);
+  if (!base || base !== trimmed) {
+    throw new Error(`Invalid resource filename: ${rawName}`);
   }
   return base;
 }

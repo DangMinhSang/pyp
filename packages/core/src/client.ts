@@ -1,3 +1,4 @@
+import path from 'node:path';
 import { getPolygonApiMethod } from './catalog.js';
 import {
   DEFAULT_POLYGON_API_URL,
@@ -140,12 +141,92 @@ export class PolygonApiError extends Error {
 }
 
 const MULTILINE_STATEMENT_NAME_RE = /[\r\n\u2028\u2029]/;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const ILLEGAL_FILENAME_CHAR_RE = /[<>:"|?*]/;
+const WINDOWS_RESERVED_NAME_RE = /^(con|prn|aux|nul|com[1-9\u00b9\u00b2\u00b3]|lpt[1-9\u00b9\u00b2\u00b3])[ .]*(\.|$)/i;
+
+/**
+ * Valid Polygon API method name pattern (e.g. `problems.list`, `problem.saveStatement`).
+ * Rejects path traversal (`../`), query injection, slashes, and whitespace.
+ */
+export const POLYGON_METHOD_NAME_RE = /^[a-zA-Z][a-zA-Z0-9]*\.[a-zA-Z][a-zA-Z0-9]*$/;
+
+/**
+ * Known read-only Polygon API endpoints that are safe to auto-retry on transient 429/5xx/network errors.
+ * Non-idempotent / mutating endpoints (e.g. `problem.create`, `problem.commitChanges`,
+ * `problem.buildPackage`, `problem.addIssue`, `problem.addStressCountertest`, `problem.save*`,
+ * `problem.delete*`) are never auto-retried unless `options.retryable === true`.
+ */
+export const READ_ONLY_POLYGON_METHODS: ReadonlySet<string> = new Set([
+  'problems.list',
+  'contest.problems',
+  'problem.accesses',
+  'problem.info',
+  'problem.note',
+  'problem.viewTags',
+  'problem.viewGeneralDescription',
+  'problem.viewGeneralTutorial',
+  'problem.statements',
+  'problem.renderStatements',
+  'problem.statementResources',
+  'problem.viewStatementResource',
+  'problem.checker',
+  'problem.validator',
+  'problem.extraValidators',
+  'problem.interactor',
+  'problem.validatorTests',
+  'problem.checkerTests',
+  'problem.files',
+  'problem.viewFile',
+  'problem.solutions',
+  'problem.viewSolution',
+  'problem.script',
+  'problem.tests',
+  'problem.previewTests',
+  'problem.testInput',
+  'problem.testAnswer',
+  'problem.viewTestGroup',
+  'problem.materials',
+  'problem.packages',
+  'problem.package',
+  'problem.invocations',
+  'problem.invocation',
+  'problem.cautions',
+  'problem.issues',
+  'problem.stresses',
+]);
 
 /**
  * Polygon rejects statement names containing CR, LF, U+2028, or U+2029.
  */
 export function isValidStatementName(name: string): boolean {
   return !MULTILINE_STATEMENT_NAME_RE.test(name);
+}
+
+/**
+ * Sanitizes a downloaded filename (e.g. from `Content-Disposition`) so it can never
+ * traverse outside a target directory or contain path separators / control characters.
+ */
+export function sanitizeDownloadFilename(rawName: string | undefined | null): string | undefined {
+  if (!rawName) return undefined;
+  const trimmed = rawName.trim();
+  if (!trimmed || CONTROL_CHAR_RE.test(trimmed)) return undefined;
+  // Normalize backslashes before basename so Windows-style separators are stripped on all OSes.
+  const base = path.posix.basename(trimmed.replace(/\\/g, '/')).trim();
+  if (
+    !base ||
+    base === '.' ||
+    base === '..' ||
+    /[. ]$/.test(base) ||
+    base.includes('/') ||
+    base.includes('\\') ||
+    CONTROL_CHAR_RE.test(base) ||
+    ILLEGAL_FILENAME_CHAR_RE.test(base) ||
+    WINDOWS_RESERVED_NAME_RE.test(base)
+  ) {
+    return undefined;
+  }
+  return base;
 }
 
 function normalizeBaseUrl(url?: string): string {
@@ -161,18 +242,21 @@ function joinList(value: string | ReadonlyArray<string | number> | undefined, se
   return String(value);
 }
 
-function parseContentDispositionFilename(header: string | null): string | undefined {
+export function parseContentDispositionFilename(header: string | null): string | undefined {
   if (!header) return undefined;
+  let candidate: string | undefined;
   const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
   if (utf8Match?.[1]) {
     try {
-      return decodeURIComponent(utf8Match[1].trim());
+      candidate = decodeURIComponent(utf8Match[1].trim());
     } catch {
-      return utf8Match[1].trim();
+      candidate = utf8Match[1].trim();
     }
+  } else {
+    const match = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+    candidate = match?.[1]?.trim();
   }
-  const match = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
-  return match?.[1]?.trim();
+  return sanitizeDownloadFilename(candidate);
 }
 
 function tryParsePolygonFailure(
@@ -296,6 +380,22 @@ export class PolygonClient {
     options: PolygonCallRawOptions = {},
   ): Promise<PolygonCallRawResult> {
     const cleanMethod = method.replace(/^\/+/, '');
+    if (!POLYGON_METHOD_NAME_RE.test(cleanMethod)) {
+      throw new PolygonApiError({
+        method: cleanMethod,
+        comment: `Invalid Polygon API method name: "${method}"`,
+      });
+    }
+
+    if (options.signal?.aborted) {
+      throw new PolygonApiError({
+        method: cleanMethod,
+        comment: 'Request was aborted',
+        isNetworkError: true,
+        cause: options.signal.reason,
+      });
+    }
+
     const spec = getPolygonApiMethod(cleanMethod);
     const expectedType: PolygonResponseType =
       options.responseType && options.responseType !== 'auto'
@@ -303,6 +403,21 @@ export class PolygonClient {
         : spec?.responseType ?? 'json';
 
     const effectiveParams: PolygonParams = { ...params };
+    const listSeparators: Record<string, string> = {
+      tags: ',',
+      testIndices: ',',
+      dependencies: ',',
+      solutionNames: ',',
+      stressIndices: ',',
+      forTypes: ';',
+      stages: ';',
+      assets: ';',
+    };
+    for (const [key, value] of Object.entries(effectiveParams)) {
+      if (Array.isArray(value) && listSeparators[key] && spec?.parameters.some((param) => param.name === key)) {
+        effectiveParams[key] = value.map(String).join(listSeparators[key]);
+      }
+    }
     if (
       this.defaultPin !== undefined &&
       effectiveParams.pin === undefined &&
@@ -314,11 +429,33 @@ export class PolygonClient {
     const url = `${this.baseUrl}/${cleanMethod}`;
     const timeoutMs = options.timeoutMs ?? this.timeoutMs;
     const transport = options.transport ?? this.defaultTransport;
+    const isRetryableMethod = options.retryable ?? READ_ONLY_POLYGON_METHODS.has(cleanMethod);
+    const effectiveMaxRetries = isRetryableMethod ? this.maxRetries : 0;
+    const waitForRetry = async (retryNumber: number): Promise<void> => {
+      try {
+        await sleep(this.retryDelayMs * 2 ** (retryNumber - 1), options.signal);
+      } catch (err) {
+        throw new PolygonApiError({
+          method: cleanMethod,
+          comment: 'Request was aborted',
+          isNetworkError: true,
+          cause: err,
+        });
+      }
+    };
 
     let attempt = 0;
     let lastError: unknown;
 
-    while (attempt <= this.maxRetries) {
+    while (attempt <= effectiveMaxRetries) {
+      if (options.signal?.aborted) {
+        throw new PolygonApiError({
+          method: cleanMethod,
+          comment: 'Request was aborted',
+          isNetworkError: true,
+          cause: options.signal.reason,
+        });
+      }
       // Fresh timestamp + rand + apiSig on every attempt.
       const signed = signPolygonRequest({
         method: cleanMethod,
@@ -348,6 +485,7 @@ export class PolygonClient {
         controller.abort(options.signal?.reason ?? new Error('Request aborted'));
       };
       options.signal?.addEventListener('abort', onExternalAbort, { once: true });
+      if (options.signal?.aborted) onExternalAbort();
 
       try {
         const response = await this.fetchImpl(url, {
@@ -355,12 +493,12 @@ export class PolygonClient {
           headers,
           body,
           signal: controller.signal,
+          redirect: 'error',
         });
 
+        const rawArrayBuffer = await response.arrayBuffer();
         clearTimeout(timeoutHandle);
         options.signal?.removeEventListener('abort', onExternalAbort);
-
-        const rawArrayBuffer = await response.arrayBuffer();
         const rawBuffer = Buffer.from(rawArrayBuffer);
         const contentType = response.headers.get('content-type') ?? 'application/octet-stream';
         const filename = parseContentDispositionFilename(response.headers.get('content-disposition'));
@@ -374,6 +512,11 @@ export class PolygonClient {
         // even for plain-text or binary endpoints like problem.package / problem.viewFile / problem.script.
         const failure = tryParsePolygonFailure(rawBuffer, contentType, response.status);
         if (failure) {
+          if (!response.ok && isRetryableStatus(response.status) && attempt < effectiveMaxRetries) {
+            attempt++;
+            await waitForRetry(attempt);
+            continue;
+          }
           throw new PolygonApiError({
             method: cleanMethod,
             comment: failure.comment,
@@ -383,9 +526,9 @@ export class PolygonClient {
         }
 
         if (!response.ok) {
-          if (isRetryableStatus(response.status) && attempt < this.maxRetries) {
+          if (isRetryableStatus(response.status) && attempt < effectiveMaxRetries) {
             attempt++;
-            await sleep(this.retryDelayMs * 2 ** (attempt - 1), options.signal);
+            await waitForRetry(attempt);
             continue;
           }
           throw new PolygonApiError({
@@ -436,6 +579,14 @@ export class PolygonClient {
           });
         }
 
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new PolygonApiError({
+            method: cleanMethod,
+            comment: 'Expected a Polygon API JSON response object',
+            httpStatus: response.status,
+          });
+        }
+
         if (parsed.status === 'FAILED') {
           throw new PolygonApiError({
             method: cleanMethod,
@@ -478,9 +629,9 @@ export class PolygonClient {
         }
 
         lastError = err;
-        if (attempt < this.maxRetries) {
+        if (attempt < effectiveMaxRetries) {
           attempt++;
-          await sleep(this.retryDelayMs * 2 ** (attempt - 1), options.signal);
+          await waitForRetry(attempt);
           continue;
         }
 

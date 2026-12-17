@@ -24,7 +24,14 @@ export interface LaunchDesktopOptions {
  * Resolves the absolute path to the installed `electron` binary.
  */
 export function resolveElectronBinary(): string {
-  const electronBinary = require('electron') as unknown;
+  let electronBinary: unknown;
+  try {
+    electronBinary = require('electron') as unknown;
+  } catch (err) {
+    throw new Error(
+      `Unable to resolve the Electron binary. Ensure dependencies are installed ("npm install"). (${err instanceof Error ? err.message : String(err)})`,
+    );
+  }
   if (typeof electronBinary !== 'string' || !electronBinary) {
     throw new Error(
       'Unable to resolve the Electron binary. Ensure dependencies are installed ("npm install").',

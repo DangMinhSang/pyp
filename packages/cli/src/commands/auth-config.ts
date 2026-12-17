@@ -5,7 +5,7 @@ import { DEFAULT_POLYGON_API_URL } from '@pyp/core';
 import { SUPPORTED_UI_LOCALES, isUiLocale } from '@pyp/i18n';
 import type { CliContext } from '../context.js';
 import { printError, printJson, printSuccess, printWarn } from '../output.js';
-import { formatTable, promptInput } from '../utils.js';
+import { formatTable, promptInput, promptSecret } from '../utils.js';
 
 export function registerAuthAndConfigCommands(program: Command, ctx: CliContext): void {
   const t0 = ctx.getTranslator();
@@ -21,7 +21,7 @@ export function registerAuthAndConfigCommands(program: Command, ctx: CliContext)
     .option('-n, --name <name>', 'Profile name')
     .option('-k, --key <apiKey>', 'Polygon API key')
     .option('-s, --secret <apiSecret>', 'Polygon API secret')
-    .option('-u, --url <apiUrl>', 'Polygon API base URL', DEFAULT_POLYGON_API_URL)
+    .option('-u, --url <apiUrl>', 'Polygon API base URL')
     .option('--pin <pin>', 'Optional default PIN')
     .option('--active', 'Set this profile as active (default for first profile)')
     .action(
@@ -50,14 +50,14 @@ export function registerAuthAndConfigCommands(program: Command, ctx: CliContext)
           }
           let apiSecret = opts.secret;
           if (!apiSecret && !ctx.profileStore.getProfile(name)) {
-            apiSecret = await promptInput(t('cli.promptApiSecret'));
+            apiSecret = await promptSecret(t('cli.promptApiSecret'));
           }
 
           const saved = ctx.profileStore.saveProfile({
             name,
             apiKey,
             apiSecret,
-            apiUrl: opts.url,
+            apiUrl: opts.url ?? ctx.getGlobalOpts().apiUrl,
             pin: opts.pin,
             setActive: opts.active,
           });

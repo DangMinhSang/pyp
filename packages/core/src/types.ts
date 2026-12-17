@@ -43,6 +43,8 @@ export interface PolygonCallRawOptions {
   signal?: AbortSignal;
   /** Optional filename hint when sending a binary field via multipart/form-data. */
   fileName?: string;
+  /** Override whether transient 429/5xx/network errors may be retried. Defaults to true for read-only endpoints and false for mutating endpoints. */
+  retryable?: boolean;
 }
 
 export interface PolygonCallRawResult {

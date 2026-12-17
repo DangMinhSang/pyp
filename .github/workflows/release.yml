@@ -9,6 +9,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build-and-release-windows:
     name: Build, Test & Release Windows Desktop (.exe) + CLI
@@ -16,20 +20,35 @@ jobs:
 
     steps:
       - name: Checkout repository (SHA-256 compatible)
-        shell: bash
+        shell: pwsh
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           SERVER_URL: ${{ github.server_url }}
           REPO_URL: ${{ github.server_url }}/${{ github.repository }}.git
           REF_NAME: ${{ github.ref_name }}
+          EXPECTED_SHA: ${{ github.sha }}
         run: |
-          set -euo pipefail
-          AUTH_B64=$(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\r\n')
-          find . -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
-          git -c "http.${SERVER_URL}/.extraheader=AUTHORIZATION: basic ${AUTH_B64}" \
-            clone --depth 1 --branch "$REF_NAME" "$REPO_URL" .
-          git status --short --branch
-          git rev-parse HEAD
+          $ErrorActionPreference = 'Stop'
+          $authBytes = [Text.Encoding]::UTF8.GetBytes("x-access-token:$env:GITHUB_TOKEN")
+          $authHeader = 'AUTHORIZATION: basic ' + [Convert]::ToBase64String($authBytes)
+          git -c "http.$env:SERVER_URL/.extraheader=$authHeader" clone --depth 1 --branch "$env:REF_NAME" "$env:REPO_URL" .
+          if ($LASTEXITCODE -ne 0) { throw 'Git clone failed' }
+          $actualSha = (git rev-parse HEAD).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualSha -ne $env:EXPECTED_SHA) {
+            throw "Ref moved: expected $env:EXPECTED_SHA, received $actualSha. Start a new workflow run for the current ref."
+          }
+
+      - name: Verify release version
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: pwsh
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $package = Get-Content -Raw package.json | ConvertFrom-Json
+          if ($env:RELEASE_TAG -ne "v$($package.version)") {
+            throw "Tag $env:RELEASE_TAG does not match package version $($package.version)"
+          }
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
@@ -41,7 +60,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install
+          npm ci
 
       - name: Build all workspaces
         shell: bash
@@ -85,9 +104,9 @@ jobs:
           tag_name: ${{ github.ref_name }}
           name: PYP ${{ github.ref_name }}
           generate_release_notes: true
+          fail_on_unmatched_files: true
           files: |
             packages/desktop/release/*.exe
-            packages/desktop/release/*.exe.blockmap
             *.tgz
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

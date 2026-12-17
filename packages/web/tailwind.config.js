@@ -6,8 +6,24 @@ export default {
     extend: {
       colors: {
         canvas: {
-          dark: '#0b1120',
-          light: '#f1f5f9',
+          dark: '#16181c',
+          light: '#ffffff',
+        },
+        chrome: {
+          dark: '#111214',
+          light: '#f6f7f9',
+        },
+        panel: {
+          dark: '#1c1f24',
+          light: '#ffffff',
+        },
+        divider: {
+          dark: '#2a2e35',
+          light: '#e4e7ec',
+        },
+        accent: {
+          DEFAULT: '#2563eb',
+          dark: '#3b76e8',
         },
       },
       fontFamily: {

@@ -1,1720 +1,582 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import {
-  AlertTriangle,
-  BookOpen,
-  CloudUpload,
-  Columns2,
-  Copy,
-  Eye,
-  FileText,
-  FolderGit2,
-  Globe,
-  Image as ImageIcon,
-  Loader2,
-  Moon,
-  PenLine,
-  Plus,
-  RefreshCw,
-  Save,
-  Search,
-  Send,
-  Sparkles,
-  Sun,
-  Upload,
-  Zap,
-} from 'lucide-react';
-import { useApp } from '../context/AppContext';
+import React, { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
+import type { StatementSectionLabels } from '@pyp/i18n';
+import { AlertTriangle, Columns2, Copy, Eye, FileText, Image as ImageIcon, Loader2, Plus, RefreshCw, Save, Send, Upload } from 'lucide-react';
+import { useApp, type ProblemBundle, type SampleTestEntry } from '../context/AppContext';
 import { useI18n } from '../lib/i18n';
 import { api } from '../lib/api';
-import { renderPolygonLatex, validateStatementName } from '../lib/latexPreview';
-import { cn, copyToClipboard, formatBytes, QUICK_STATEMENT_LANGUAGES } from '../lib/utils';
-import { Badge } from '../components/Badge';
-import { EmptyProblemState } from '../components/EmptyProblemState';
+import { normalizeStatementText, renderPolygonLatex, validateStatementName } from '../lib/latexPreview';
+import { cn, copyToClipboard, formatBytes } from '../lib/utils';
 import { Modal } from '../components/Modal';
-import { DualRingSpinner, FetchingCard } from '../components/Spinner';
-import type {
-  PolygonFile,
-  PolygonStatement,
-  PolygonTest,
-  ProblemInfo,
-  ProblemWorkspace,
-} from '../types/polygon';
+import { CodeEditor } from '../components/CodeEditor';
+import type { PolygonFile, PolygonStatement, PolygonTest, ProblemInfo, ProblemWorkspace, WorkspaceTestEntry } from '../types/polygon';
 
-type EditorFieldKey =
-  | 'legend'
-  | 'input'
-  | 'output'
-  | 'interaction'
-  | 'scoring'
-  | 'notes'
-  | 'tutorial';
+type EditorFieldKey = Exclude<keyof PolygonStatement, 'encoding' | 'name'>;
+type StatementMap = Record<string, PolygonStatement>;
+type BusyKey = 'loading' | 'saving' | 'pushingAll' | 'uploadingResource';
 
-type SectionFocus = 'all' | 'legend' | 'io' | 'interaction' | 'notes' | 'resources';
+const STATEMENT_FIELDS: Array<keyof PolygonStatement> = [
+  'encoding', 'name', 'legend', 'input', 'output', 'interaction', 'scoring', 'notes', 'tutorial',
+];
+const PREVIEW_FIELDS: EditorFieldKey[] = ['legend', 'input', 'output', 'interaction', 'scoring', 'notes', 'tutorial'];
+const DEFAULT_INFO: ProblemInfo = { inputFile: 'stdin', outputFile: 'stdout', timeLimit: 1000, memoryLimit: 256, interactive: false };
+const EMPTY_STATEMENT: PolygonStatement = { encoding: 'UTF-8', name: '', legend: '', input: '', output: '', notes: '', tutorial: '' };
 
-interface LatexSnippet {
-  label: string;
-  insert: string;
-  title: string;
+interface StatementDraft {
+  statements: StatementMap;
+  dirtyFields: Record<string, Array<keyof PolygonStatement>>;
+  activeLang: string;
+  info: ProblemInfo;
+  resources: PolygonFile[];
+  sampleTests: SampleTestEntry[];
+  workspaceProject: ProblemWorkspace | null;
+  hydrated: boolean;
+  loading: boolean;
+  saving: boolean;
+  pushingAll: boolean;
+  uploadingResource: boolean;
 }
 
-const LATEX_SNIPPETS: LatexSnippet[] = [
-  { label: '$x$', insert: '$ $', title: 'Inline math' },
-  { label: '$$', insert: '\n$$\n\n$$\n', title: 'Display math' },
-  { label: '\\t{}', insert: '\\t{}', title: 'Monospace / code' },
-  { label: '\\bf{}', insert: '\\bf{}', title: 'Bold' },
-  { label: '\\it{}', insert: '\\it{}', title: 'Italic' },
-  {
-    label: 'itemize',
-    insert: '\n\\begin{itemize}\n\\item \n\\item \n\\end{itemize}\n',
-    title: 'Bullet list',
-  },
-  { label: '\\le', insert: '\\le ', title: 'Less or equal' },
-  { label: '\\ge', insert: '\\ge ', title: 'Greater or equal' },
-  { label: '\\dots', insert: '\\dots ', title: 'Ellipsis' },
-  {
-    label: '\\includegraphics',
-    insert: '\\includegraphics[width=8cm]{image.png}',
-    title: 'Insert image resource',
-  },
-];
+export class StatementDraftStore {
+  private drafts = new Map<string, StatementDraft>();
+  private listeners = new Set<() => void>();
 
-function emptyStatement(): PolygonStatement {
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  get = (key: string): StatementDraft => {
+    let draft = this.drafts.get(key);
+    if (!draft) {
+      draft = { statements: {}, dirtyFields: {}, activeLang: '', info: DEFAULT_INFO, resources: [], sampleTests: [], workspaceProject: null, hydrated: false, loading: false, saving: false, pushingAll: false, uploadingResource: false };
+      this.drafts.set(key, draft);
+    }
+    return draft;
+  };
+
+  patch(key: string, patch: Partial<StatementDraft>) {
+    this.drafts.set(key, { ...this.get(key), ...patch });
+    this.listeners.forEach((listener) => listener());
+  }
+
+  hydrate(key: string, incoming: Partial<Omit<StatementDraft, 'dirtyFields'>>) {
+    const draft = this.get(key);
+    let statements = draft.statements;
+    if (incoming.statements !== undefined) {
+      statements = { ...incoming.statements };
+      for (const [lang, fields] of Object.entries(draft.dirtyFields)) {
+        if (!fields.length) continue;
+        const merged = { ...(statements[lang] ?? EMPTY_STATEMENT) };
+        for (const field of fields) merged[field] = draft.statements[lang]?.[field];
+        statements[lang] = merged;
+      }
+    }
+    this.patch(key, {
+      ...incoming,
+      statements,
+      activeLang: statements[draft.activeLang] ? draft.activeLang : Object.keys(statements)[0] ?? '',
+    });
+  }
+
+  edit(key: string, lang: string, field: keyof PolygonStatement, value: string) {
+    const draft = this.get(key);
+    if (!lang || !draft.statements[lang]) return;
+    this.patch(key, {
+      statements: { ...draft.statements, [lang]: { ...draft.statements[lang], [field]: value } },
+      dirtyFields: { ...draft.dirtyFields, [lang]: [...new Set([...(draft.dirtyFields[lang] ?? []), field])] },
+    });
+  }
+
+  addLanguage(key: string, lang: string, statement: PolygonStatement) {
+    const draft = this.get(key);
+    if (draft.statements[lang]) {
+      this.patch(key, { activeLang: lang });
+      return;
+    }
+    this.patch(key, {
+      statements: { ...draft.statements, [lang]: { ...EMPTY_STATEMENT, ...statement } },
+      dirtyFields: { ...draft.dirtyFields, [lang]: [...STATEMENT_FIELDS] },
+      activeLang: lang,
+    });
+  }
+
+  acknowledge(key: string, lang: string, saved: PolygonStatement) {
+    const draft = this.get(key);
+    const fields = (draft.dirtyFields[lang] ?? []).filter((field) => draft.statements[lang]?.[field] !== saved[field]);
+    this.patch(key, { dirtyFields: { ...draft.dirtyFields, [lang]: fields } });
+  }
+}
+
+const statementDrafts = new StatementDraftStore();
+const sampleRequests = new WeakMap<PolygonTest[], Map<string, Promise<SampleTestEntry[]>>>();
+
+export class StatementProfileGuard {
+  generation = 0;
+  constructor(private key: string) {}
+
+  select(key: string) {
+    if (key !== this.key) { this.key = key; this.generation++; }
+    return this.generation;
+  }
+
+  capture() {
+    const generation = this.generation;
+    return () => this.generation === generation;
+  }
+}
+
+export function statementSampleValues(test: PolygonTest | WorkspaceTestEntry) {
   return {
-    encoding: 'UTF-8',
-    name: '',
-    legend: '',
-    input: '',
-    output: '',
-    interaction: '',
-    scoring: '',
-    notes: '',
-    tutorial: '',
+    input: test.inputForStatement ?? test.inputForStatements ?? test.input,
+    output: test.outputForStatement ?? test.outputForStatements ?? ('answer' in test ? test.answer : undefined),
   };
 }
 
-interface RenderedStatementHtml {
-  legend: string;
-  input: string;
-  output: string;
-  interaction: string;
-  scoring: string;
-  notes: string;
-  tutorial: string;
+export function resolveStatementSamples(
+  tests: PolygonTest[],
+  scope: string,
+  fetchValue: (method: 'problem.testInput' | 'problem.testAnswer', index: number) => Promise<string>
+): Promise<SampleTestEntry[]> {
+  let requests = sampleRequests.get(tests);
+  if (!requests) { requests = new Map(); sampleRequests.set(tests, requests); }
+  const pending = requests.get(scope);
+  if (pending) return pending;
+  let failed = false;
+  const request = Promise.all(tests.filter((test) => test.useInStatements).slice(0, 8).map(async (test) => {
+    const inline = statementSampleValues(test);
+    const [input, output] = await Promise.allSettled([
+      inline.input !== undefined ? Promise.resolve(inline.input) : Promise.resolve().then(() => fetchValue('problem.testInput', test.index)),
+      inline.output !== undefined ? Promise.resolve(inline.output) : Promise.resolve().then(() => fetchValue('problem.testAnswer', test.index)),
+    ]);
+    if (input.status === 'rejected' || output.status === 'rejected') failed = true;
+    return {
+      index: test.index,
+      input: input.status === 'fulfilled' && typeof input.value === 'string' ? input.value : inline.input ?? '',
+      output: output.status === 'fulfilled' && typeof output.value === 'string' ? output.value : inline.output ?? '',
+    };
+  })).then((samples) => { if (failed) requests.delete(scope); return samples; });
+  requests.set(scope, request);
+  return request;
 }
 
-const EMPTY_RENDERED_HTML: RenderedStatementHtml = {
-  legend: '',
-  input: '',
-  output: '',
-  interaction: '',
-  scoring: '',
-  notes: '',
-  tutorial: '',
-};
-
-// Lightweight in-memory LRU cache (max 32 entries) so switching languages
-// (e.g. vi <-> en <-> zh) renders compiled KaTeX HTML in 0ms!
-const PREVIEW_LRU_MAX = 32;
-const previewHtmlLruCache = new Map<string, RenderedStatementHtml>();
-
-function buildPreviewCacheKey(st: PolygonStatement): string {
-  return [
-    st.legend || '',
-    st.input || '',
-    st.output || '',
-    st.interaction || '',
-    st.scoring || '',
-    st.notes || '',
-    st.tutorial || '',
-  ].join('\u0000');
+export function statementSaveParams(problemId: number, lang: string, statement: PolygonStatement) {
+  const params: Record<string, string | number> = { problemId, lang };
+  for (const field of STATEMENT_FIELDS) {
+    const value = statement[field];
+    if ((field === 'interaction' || field === 'scoring') && value === undefined) continue;
+    params[field] = field === 'encoding' ? value || 'UTF-8' : value ?? '';
+  }
+  return params;
 }
 
-function getCachedPreviewHtml(key: string): RenderedStatementHtml | undefined {
-  const hit = previewHtmlLruCache.get(key);
-  if (!hit) return undefined;
-  // Refresh LRU recency
-  previewHtmlLruCache.delete(key);
-  previewHtmlLruCache.set(key, hit);
+export async function persistPolygonStatements(
+  store: StatementDraftStore,
+  scope: string,
+  entries: ReadonlyArray<readonly [string, PolygonStatement]>,
+  isCurrent: () => boolean,
+  save: (lang: string, statement: PolygonStatement) => Promise<unknown>,
+  onSaved: (lang: string, statement: PolygonStatement) => void
+) {
+  for (const [lang, statement] of entries) {
+    if (!isCurrent()) throw new Error('Polygon profile changed. Remaining statements stay unsaved.');
+    await save(lang, statement);
+    if (!isCurrent()) throw new Error('Polygon profile changed. Statement draft kept unsaved.');
+    store.acknowledge(scope, lang, statement);
+    onSaved(lang, statement);
+  }
+}
+
+type RenderedStatement = Record<EditorFieldKey, string>;
+const EMPTY_PREVIEW = Object.fromEntries(PREVIEW_FIELDS.map((field) => [field, ''])) as RenderedStatement;
+const previewCache = new Map<string, RenderedStatement>();
+
+function cachedPreview(key: string) {
+  const hit = previewCache.get(key);
+  if (hit) { previewCache.delete(key); previewCache.set(key, hit); }
   return hit;
 }
 
-function setCachedPreviewHtml(key: string, value: RenderedStatementHtml): void {
-  if (previewHtmlLruCache.has(key)) {
-    previewHtmlLruCache.delete(key);
-  } else if (previewHtmlLruCache.size >= PREVIEW_LRU_MAX) {
-    const oldestKey = previewHtmlLruCache.keys().next().value;
-    if (oldestKey !== undefined) {
-      previewHtmlLruCache.delete(oldestKey);
-    }
-  }
-  previewHtmlLruCache.set(key, value);
+export function scheduleStatementPreview(statement: PolygonStatement, fetching: boolean, commit: (html: RenderedStatement) => void) {
+  if (fetching) return () => {};
+  const key = JSON.stringify(PREVIEW_FIELDS.map((field) => statement[field] ?? ''));
+  const hit = cachedPreview(key);
+  if (hit) { commit(hit); return () => {}; }
+  let frame: number | undefined;
+  let cancelled = false;
+  const timer = window.setTimeout(() => {
+    frame = window.requestAnimationFrame(() => {
+      if (cancelled) return;
+      const html = Object.fromEntries(PREVIEW_FIELDS.map((field) => [field, renderPolygonLatex(statement[field] ?? '')])) as RenderedStatement;
+      previewCache.set(key, html);
+      if (previewCache.size > 32) previewCache.delete(previewCache.keys().next().value!);
+      commit(html);
+    });
+  }, 150);
+  return () => { cancelled = true; window.clearTimeout(timer); if (frame !== undefined) window.cancelAnimationFrame(frame); };
 }
 
-function compileStatementHtml(st: PolygonStatement): RenderedStatementHtml {
-  return {
-    legend: renderPolygonLatex(st.legend || ''),
-    input: renderPolygonLatex(st.input || ''),
-    output: renderPolygonLatex(st.output || ''),
-    interaction: renderPolygonLatex(st.interaction || ''),
-    scoring: renderPolygonLatex(st.scoring || ''),
-    notes: renderPolygonLatex(st.notes || ''),
-    tutorial: renderPolygonLatex(st.tutorial || ''),
-  };
+function useStatementPreview(scope: string, lang: string, statement: PolygonStatement, fetching: boolean) {
+  const key = JSON.stringify(PREVIEW_FIELDS.map((field) => statement[field] ?? ''));
+  const identity = JSON.stringify([scope, lang]);
+  const [preview, setPreview] = useState({ identity, key: '', html: EMPTY_PREVIEW });
+  const [compiling, setCompiling] = useState(false);
+  useEffect(() => {
+    if (fetching || !lang) { setCompiling(false); return; }
+    setCompiling(true);
+    return scheduleStatementPreview(statement, fetching, (html) => { setPreview({ identity, key, html }); setCompiling(false); });
+  }, [scope, lang, key, fetching]);
+  return { html: preview.identity === identity ? preview.html : EMPTY_PREVIEW, compiling };
 }
+
+interface StatementPreviewProps {
+  title: string;
+  lang?: string;
+  rtl?: boolean;
+  busy: boolean;
+  info: ProblemInfo;
+  labels: StatementSectionLabels;
+  rendered: RenderedStatement;
+  samples: SampleTestEntry[];
+  copyLabel: string;
+  onCopy: (value: string) => void;
+}
+
+export function StatementPreview({ title, lang, rtl, busy, info, labels, rendered, samples, copyLabel, onCopy }: StatementPreviewProps) {
+  const sectionLabels: Record<EditorFieldKey, string> = { legend: '', input: labels.input, output: labels.output, interaction: labels.interaction, scoring: labels.scoring, notes: labels.note, tutorial: labels.tutorial };
+  const renderSection = (field: EditorFieldKey) => rendered[field] ? (
+    <section key={field} className="polygon-preview-section">
+      {sectionLabels[field] && <h3 className="polygon-preview-section-title">{sectionLabels[field]}</h3>}
+      <div dangerouslySetInnerHTML={{ __html: rendered[field] }} />
+    </section>
+  ) : null;
+
+  return (
+    <article className="polygon-preview" lang={lang} dir={rtl ? 'rtl' : 'ltr'} aria-busy={busy}>
+      <header className="polygon-preview-header">
+        <h2 className="polygon-preview-title">{normalizeStatementText(title)}</h2>
+        <dl>
+          <div><dt>{labels.timeLimit}:</dt><dd>{info.timeLimit / 1000} {labels.seconds}</dd></div>
+          <div><dt>{labels.memoryLimit}:</dt><dd>{info.memoryLimit} {labels.megabytes}</dd></div>
+          <div><dt>{labels.inputFile}:</dt><dd>{info.inputFile === 'stdin' ? labels.standardInput : info.inputFile}</dd></div>
+          <div><dt>{labels.outputFile}:</dt><dd>{info.outputFile === 'stdout' ? labels.standardOutput : info.outputFile}</dd></div>
+        </dl>
+      </header>
+      {renderSection('legend')}
+      {renderSection('input')}
+      {renderSection('output')}
+      {renderSection('interaction')}
+      {renderSection('scoring')}
+      {samples.length > 0 && <section className="polygon-preview-samples">
+        <h3 className="polygon-preview-section-title">{labels.examples}</h3>
+        {samples.map((sample) => <div key={sample.index} className="polygon-preview-sample">
+          {([['input', labels.exampleInput], ['output', labels.exampleOutput]] as const).map(([field, label]) => (
+            <div key={field} className="polygon-preview-sample-data">
+              <div className="polygon-preview-sample-heading">
+                <h4>{label}</h4>
+                <button type="button" className="polygon-preview-sample-copy" aria-label={`${copyLabel} ${label} ${sample.index}`} onClick={() => onCopy(sample[field])}>{copyLabel}</button>
+              </div>
+              <pre dir="ltr">{sample[field]}</pre>
+            </div>
+          ))}
+        </div>)}
+      </section>}
+      {renderSection('notes')}
+      {renderSection('tutorial')}
+    </article>
+  );
+}
+
+const TOOL_BUTTON = 'inline-flex h-8 items-center justify-center gap-1.5 rounded px-2 text-xs font-medium text-slate-700 hover:bg-slate-100 disabled:opacity-40 dark:text-slate-200 dark:hover:bg-slate-800';
+const INPUT_BASE = 'rounded border border-slate-300 bg-white px-3 text-slate-900 focus:outline-none focus:ring-1 focus:ring-slate-500 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100';
+const INPUT = `${INPUT_BASE} w-full py-2 text-sm`;
+const TOOL_SELECT = `${INPUT_BASE} h-8 w-auto py-0 text-xs`;
 
 export function StatementEditorView() {
-  const {
-    activeProblemId,
-    activeProblemBundle,
-    problemPrefetchState,
-    prefetchProblem,
-    updateProblemCache,
-    workspaceDir,
-    toast,
-  } = useApp();
+  const { activeProblemId, activeProblemBundle, activeProfile, profiles, problemCache, problemPrefetchState, prefetchProblem, updateProblemCache, workspaceDir, toast } = useApp();
   const { t, polygonLanguages, getPolygonLangInfo, getPreviewLabels } = useI18n();
-
-  const [sourceMode, setSourceMode] = useState<'polygon' | 'workspace'>(
-    activeProblemId ? 'polygon' : 'workspace'
-  );
+  const [sourceMode, setSourceMode] = useState<'polygon' | 'workspace'>(activeProblemId ? 'polygon' : 'workspace');
   const [viewMode, setViewMode] = useState<'split' | 'editor' | 'preview'>('split');
-  const [sectionFocus, setSectionFocus] = useState<SectionFocus>('all');
-  const [paperPreview, setPaperPreview] = useState(true);
-
-  const [statements, setStatements] = useState<Record<string, PolygonStatement>>({});
-  const [activeLang, setActiveLang] = useState<string>('');
-  const [problemInfo, setProblemInfo] = useState<ProblemInfo>({
-    inputFile: 'stdin',
-    outputFile: 'stdout',
-    timeLimit: 1000,
-    memoryLimit: 256,
-    interactive: false,
-  });
-  const [sampleTests, setSampleTests] = useState<Array<{ index?: number; input: string; output: string }>>([]);
-  const [samplesLoading, setSamplesLoading] = useState(false);
-  const [resources, setResources] = useState<PolygonFile[]>([]);
-  const [workspaceProject, setWorkspaceProject] = useState<ProblemWorkspace | null>(null);
-
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [pushingAll, setPushingAll] = useState(false);
-  const [uploadingResource, setUploadingResource] = useState(false);
-  const [dragOver, setDragOver] = useState(false);
-
-  // Add language modal
-  const [addLangModalOpen, setAddLangModalOpen] = useState(false);
-  const [langSearch, setLangSearch] = useState('');
-  const [customLang, setCustomLang] = useState('');
-  const [useStarter, setUseStarter] = useState(true);
-
-  // Track last focused textarea for LaTeX snippet toolbar insertion
+  const [section, setSection] = useState<EditorFieldKey | 'all' | 'resources'>('all');
+  const [addLanguageOpen, setAddLanguageOpen] = useState(false);
+  const [languageSearch, setLanguageSearch] = useState('');
+  const [customLanguage, setCustomLanguage] = useState('');
+  const [starter, setStarter] = useState(true);
   const [focusedField, setFocusedField] = useState<EditorFieldKey>('legend');
   const fieldRefs = useRef<Partial<Record<EditorFieldKey, HTMLTextAreaElement | null>>>({});
+  const selectedProfile = profiles.find((profile) => profile.name === activeProfile);
+  const profileKey = JSON.stringify([activeProfile, selectedProfile?.apiUrl, selectedProfile?.apiKey]);
+  const polygonKey = JSON.stringify(['polygon', profileKey, activeProblemId]);
+  const workspaceKey = JSON.stringify(['workspace', workspaceDir]);
+  const scope = sourceMode === 'polygon' ? polygonKey : workspaceKey;
+  const profileRef = useRef(new StatementProfileGuard(profileKey));
+  const profileGeneration = profileRef.current.select(profileKey);
+  const profileIsCurrent = profileRef.current.capture();
+  const cacheRef = useRef(problemCache);
+  cacheRef.current = problemCache;
+  const requestIds = useRef(new Map<string, number>());
+  const getDraft = useCallback(() => statementDrafts.get(scope), [scope]);
+  const draft = useSyncExternalStore(statementDrafts.subscribe, getDraft, getDraft);
+  const { statements, activeLang, info, resources, sampleTests, loading, saving, pushingAll, uploadingResource } = draft;
+  const currentStatement = statements[activeLang] ?? EMPTY_STATEMENT;
+  const nameValidation = validateStatementName(currentStatement.name ?? '');
+  const canWrite = sourceMode === 'workspace' || Boolean(activeProfile && activeProblemId);
+  const fetchingProblem = sourceMode === 'polygon' && problemPrefetchState?.problemId === activeProblemId && problemPrefetchState.loading;
+  const [sampleLoadingScope, setSampleLoadingScope] = useState('');
+  const samplesLoading = sampleLoadingScope === scope;
+  const fetching = loading || Boolean(fetchingProblem) || samplesLoading || !draft.hydrated;
+  const { html: renderedPreview, compiling } = useStatementPreview(scope, activeLang, currentStatement, fetching);
+  const labels = getPreviewLabels(activeLang || 'english');
+  const previewLanguage = getPolygonLangInfo(activeLang);
+  const openLanguages = Object.keys(statements);
+  const dirty = Object.values(draft.dirtyFields).some((fields) => fields.length > 0);
 
-  const loadFromPolygon = useCallback(async () => {
-    if (!activeProblemId) return;
-    setLoading(true);
+  const reportError = (error: unknown) => toast.error(error instanceof Error ? error.message : String(error));
+  const busy = (key: string, field: BusyKey, value: boolean) => statementDrafts.patch(key, { [field]: value });
+  const hydrateBundle = useCallback((key: string, bundle: ProblemBundle) => {
+    const patch: Partial<StatementDraft> = { hydrated: true };
+    if (bundle.statements !== undefined) patch.statements = bundle.statements;
+    if (bundle.info) patch.info = bundle.info;
+    if (bundle.statementResources) patch.resources = bundle.statementResources;
+    if (bundle.tests) {
+      const resolved = new Map(bundle.sampleTests?.map((sample) => [sample.index, sample]));
+      patch.sampleTests = bundle.tests.filter((test) => test.useInStatements).slice(0, 8).map((test) => {
+        const values = statementSampleValues(test);
+        const sample = resolved.get(test.index);
+        return { index: test.index, input: values.input ?? sample?.input ?? '', output: values.output ?? sample?.output ?? '' };
+      });
+    } else if (bundle.sampleTests) patch.sampleTests = bundle.sampleTests;
+    statementDrafts.hydrate(key, patch);
+  }, []);
+
+  const loadFromPolygon = useCallback(async (force = true) => {
+    if (!activeProblemId || !activeProfile) return;
+    const requestId = (requestIds.current.get(polygonKey) ?? 0) + 1;
+    requestIds.current.set(polygonKey, requestId);
+    statementDrafts.patch(polygonKey, { loading: true });
     try {
-      const bundle = await prefetchProblem(activeProblemId, { force: true });
-      if (bundle) {
-        const map = bundle.statements && typeof bundle.statements === 'object' ? bundle.statements : {};
-        setStatements(map);
-        const langs = Object.keys(map);
-        setActiveLang((prev) => (prev && map[prev] ? prev : langs[0] || ''));
-        if (bundle.info) setProblemInfo(bundle.info);
-        if (Array.isArray(bundle.statementResources)) setResources(bundle.statementResources);
-        if (Array.isArray(bundle.sampleTests)) {
-          setSampleTests(bundle.sampleTests);
-        } else if (Array.isArray(bundle.tests)) {
-          const examples = bundle.tests
-            .filter((tst) => tst.useInStatements)
-            .slice(0, 8)
-            .map((tst) => ({
-              index: tst.index,
-              input: tst.inputForStatement || tst.inputForStatements || tst.input || '',
-              output: tst.outputForStatement || tst.outputForStatements || '',
-            }));
-          setSampleTests(examples);
-        }
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      const bundle = await prefetchProblem(activeProblemId, { force });
+      if (bundle && bundle.problemId === activeProblemId && profileRef.current.generation === profileGeneration && requestIds.current.get(polygonKey) === requestId) hydrateBundle(polygonKey, bundle);
+    } catch (error) {
+      if (profileRef.current.generation === profileGeneration) toast.error(error instanceof Error ? error.message : String(error));
     } finally {
-      setLoading(false);
+      if (requestIds.current.get(polygonKey) === requestId) statementDrafts.patch(polygonKey, { loading: false, hydrated: true });
     }
-  }, [activeProblemId, prefetchProblem, toast]);
+  }, [activeProblemId, activeProfile, polygonKey, profileGeneration, prefetchProblem, hydrateBundle, toast]);
 
   const loadFromWorkspace = useCallback(async () => {
-    setLoading(true);
+    const requestId = (requestIds.current.get(workspaceKey) ?? 0) + 1;
+    requestIds.current.set(workspaceKey, requestId);
+    statementDrafts.patch(workspaceKey, { loading: true });
     try {
-      const res = await api.getWorkspace(workspaceDir || undefined);
-      if (res.exists && res.project) {
-        setWorkspaceProject(res.project);
-        const map: Record<string, PolygonStatement> = {};
-        for (const [lang, st] of Object.entries(res.project.statements ?? {})) {
-          map[lang] = {
-            encoding: st.encoding || 'UTF-8',
-            name: st.name || '',
-            legend: st.legend || '',
-            input: st.input || '',
-            output: st.output || '',
-            interaction: st.interaction || '',
-            scoring: st.scoring || '',
-            notes: st.notes || '',
-            tutorial: st.tutorial || '',
-          };
-        }
-        setStatements(map);
-        const langs = Object.keys(map);
-        setActiveLang((prev) => (prev && map[prev] ? prev : langs[0] || ''));
-        if (res.project.info) setProblemInfo(res.project.info);
-        const wsResources = (res.project.resources ?? []).map((r) =>
-          typeof r === 'string'
-            ? { name: r, length: 0, modificationTimeSeconds: 0 }
-            : { name: r.name, length: r.size ?? 0, modificationTimeSeconds: 0 }
-        );
-        setResources(wsResources);
-        const examples = (res.project.tests ?? [])
-          .filter((tst) => tst.useInStatements)
-          .slice(0, 8)
-          .map((tst) => ({
-            index: tst.index,
-            input: tst.inputForStatement || tst.inputForStatements || tst.input || '',
-            output: tst.outputForStatement || tst.outputForStatements || tst.answer || '',
-          }));
-        setSampleTests(examples);
-      } else {
-        setWorkspaceProject(null);
-        setStatements({});
-        setActiveLang('');
-        setResources([]);
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setLoading(false);
-    }
-  }, [workspaceDir, toast]);
+      const response = await api.getWorkspace(workspaceDir || undefined);
+      if (requestIds.current.get(workspaceKey) !== requestId) return;
+      const project = response.exists ? response.project : undefined;
+      statementDrafts.hydrate(workspaceKey, {
+        statements: project?.statements ?? {}, hydrated: true, workspaceProject: project ?? null,
+        info: project?.info ?? DEFAULT_INFO,
+        resources: (project?.resources ?? []).map((resource) => typeof resource === 'string' ? { name: resource, length: 0, modificationTimeSeconds: 0 } : { name: resource.name, length: resource.size ?? 0, modificationTimeSeconds: 0 }),
+        sampleTests: (project?.tests ?? []).filter((test) => test.useInStatements).slice(0, 8).map((test) => { const values = statementSampleValues(test); return { index: test.index, input: values.input ?? '', output: values.output ?? '' }; }),
+      });
+    } catch (error) { toast.error(error instanceof Error ? error.message : String(error)); }
+    finally { if (requestIds.current.get(workspaceKey) === requestId) statementDrafts.patch(workspaceKey, { loading: false, hydrated: true }); }
+  }, [workspaceKey, workspaceDir, toast]);
 
-  // Hydrate immediately from prefetched activeProblemBundle when in Polygon mode (0ms instant!)
   useEffect(() => {
-    if (sourceMode !== 'polygon') {
-      void loadFromWorkspace();
-      return;
-    }
-    if (!activeProblemId) return;
+    if (sourceMode !== 'polygon') return;
+    if (activeProblemBundle?.problemId === activeProblemId) hydrateBundle(polygonKey, activeProblemBundle);
+    else if (activeProblemId && activeProfile) void loadFromPolygon(false);
+  }, [sourceMode, polygonKey, activeProblemId, activeProfile, activeProblemBundle, hydrateBundle, loadFromPolygon]);
 
-    if (activeProblemBundle) {
-      if (activeProblemBundle.statements) {
-        const map = activeProblemBundle.statements;
-        setStatements(map);
-        const langs = Object.keys(map);
-        setActiveLang((prev) => (prev && map[prev] ? prev : langs[0] || ''));
-      }
-      if (activeProblemBundle.info) {
-        setProblemInfo(activeProblemBundle.info);
-      }
-      if (activeProblemBundle.statementResources) {
-        setResources(activeProblemBundle.statementResources);
-      }
-      if (activeProblemBundle.sampleTests !== undefined) {
-        setSampleTests(activeProblemBundle.sampleTests);
-        setSamplesLoading(false);
-      } else if (activeProblemBundle.tests) {
-        const candidates = activeProblemBundle.tests
-          .filter((tst) => tst.useInStatements)
-          .slice(0, 8);
-        setSampleTests(
-          candidates.map((tst) => ({
-            index: tst.index,
-            input: tst.inputForStatement || tst.inputForStatements || tst.input || '',
-            output: tst.outputForStatement || tst.outputForStatements || '',
-          }))
-        );
-        const isPrefetching =
-          loading || Boolean(problemPrefetchState?.loading);
-        setSamplesLoading(isPrefetching && candidates.length > 0);
+  useEffect(() => {
+    if (sourceMode === 'workspace') void loadFromWorkspace();
+  }, [sourceMode, loadFromWorkspace]);
 
-        // If bundle was populated without sampleTests (e.g., cache invalidated after saving a test),
-        // fetch missing sample inputs/answers cleanly and update cache!
-        if (!isPrefetching && candidates.length > 0) {
-          let cancelled = false;
-          setSamplesLoading(true);
-          Promise.all(
-            candidates.map(async (tst) => {
-              const inlineIn = tst.inputForStatement || tst.inputForStatements || tst.input || '';
-              const inlineOut = tst.outputForStatement || tst.outputForStatements || '';
-              const [inR, outR] = await Promise.allSettled([
-                inlineIn
-                  ? Promise.resolve(inlineIn)
-                  : api.callPolygon<string>('problem.testInput', {
-                      problemId: activeProblemId,
-                      testset: 'tests',
-                      testIndex: tst.index,
-                    }),
-                inlineOut
-                  ? Promise.resolve(inlineOut)
-                  : api.callPolygon<string>('problem.testAnswer', {
-                      problemId: activeProblemId,
-                      testset: 'tests',
-                      testIndex: tst.index,
-                    }),
-              ]);
-              return {
-                index: tst.index,
-                input:
-                  inR.status === 'fulfilled' && typeof inR.value === 'string'
-                    ? inR.value
-                    : inlineIn,
-                output:
-                  outR.status === 'fulfilled' && typeof outR.value === 'string'
-                    ? outR.value
-                    : inlineOut,
-              };
-            })
-          )
-            .then((resolved) => {
-              if (!cancelled) {
-                setSampleTests(resolved);
-                updateProblemCache(activeProblemId, { sampleTests: resolved });
-              }
-            })
-            .finally(() => {
-              if (!cancelled) setSamplesLoading(false);
-            });
-          return () => {
-            cancelled = true;
-          };
-        }
-      }
-    } else if (!problemPrefetchState?.loading) {
-      void prefetchProblem(activeProblemId);
-    }
-  }, [
-    sourceMode,
-    activeProblemId,
-    activeProblemBundle,
-    problemPrefetchState?.loading,
-    problemPrefetchState?.problemId,
-    prefetchProblem,
-    updateProblemCache,
-    loadFromWorkspace,
-  ]);
+  useEffect(() => {
+    const bundle = activeProblemBundle;
+    if (sourceMode !== 'polygon' || !activeProblemId || !activeProfile || bundle?.problemId !== activeProblemId || !bundle.tests || bundle.sampleTests !== undefined || loading || fetchingProblem) return;
+    if (!bundle.tests.some((test) => test.useInStatements)) return;
+    let cancelled = false;
+    setSampleLoadingScope(scope);
+    void resolveStatementSamples(bundle.tests, polygonKey, (method, index) => {
+      if (!profileIsCurrent()) return Promise.reject(new Error('Polygon profile changed.'));
+      return api.callPolygon<string>(method, { problemId: activeProblemId, testset: 'tests', testIndex: index }, activeProfile);
+    }).then((samples) => {
+      if (cancelled || !profileIsCurrent()) return;
+      statementDrafts.patch(polygonKey, { sampleTests: samples });
+      if (cacheRef.current[activeProblemId]?.tests === bundle.tests) updateProblemCache(activeProblemId, { sampleTests: samples });
+    }).finally(() => { if (!cancelled) setSampleLoadingScope((current) => current === scope ? '' : current); });
+    return () => { cancelled = true; setSampleLoadingScope((current) => current === scope ? '' : current); };
+  }, [sourceMode, polygonKey, scope, activeProblemId, activeProfile, profileGeneration, activeProblemBundle?.tests, activeProblemBundle?.sampleTests, loading, fetchingProblem, updateProblemCache]);
 
-  const currentStatement: PolygonStatement = activeLang
-    ? statements[activeLang] ?? emptyStatement()
-    : emptyStatement();
-
-  const nameValidation = useMemo(
-    () => validateStatementName(currentStatement.name ?? ''),
-    [currentStatement.name]
-  );
-
-  const updateCurrentField = (field: keyof PolygonStatement, value: string) => {
-    if (!activeLang) return;
-    setStatements((prev) => ({
-      ...prev,
-      [activeLang]: {
-        ...(prev[activeLang] ?? emptyStatement()),
-        [field]: value,
-      },
-    }));
+  const addLanguage = (raw: string) => {
+    const lang = raw.trim().toLowerCase();
+    if (!lang || !canWrite) return;
+    const language = getPolygonLangInfo(lang);
+    statementDrafts.addLanguage(scope, lang, { ...(starter ? language?.starterTemplate : {}), encoding: language?.encoding ?? 'UTF-8' });
+    setCustomLanguage(''); setAddLanguageOpen(false);
   };
 
-  const handleAddLanguage = (langRaw: string, closeModal = true) => {
-    const lang = langRaw.trim().toLowerCase();
-    if (!lang) return;
-    if (statements[lang]) {
-      setActiveLang(lang);
-      toast.info(t('statements.languageAlreadyExists', { lang }));
-      if (closeModal) setAddLangModalOpen(false);
-      return;
-    }
-    const langInfo = getPolygonLangInfo(lang);
-    const starter = useStarter ? langInfo?.starterTemplate : undefined;
-    setStatements((prev) => ({
-      ...prev,
-      [lang]: {
-        encoding: langInfo?.encoding || 'UTF-8',
-        name: starter?.name || '',
-        legend: starter?.legend || '',
-        input: starter?.input || '',
-        output: starter?.output || '',
-        interaction: starter?.interaction || '',
-        scoring: starter?.scoring || '',
-        notes: starter?.notes || '',
-        tutorial: starter?.tutorial || '',
-      },
-    }));
-    setActiveLang(lang);
-    setCustomLang('');
-    if (closeModal) setAddLangModalOpen(false);
+  const insertLatex = (snippet: string) => {
+    if (!activeLang || !canWrite) return;
+    const textarea = fieldRefs.current[focusedField];
+    const value = currentStatement[focusedField] ?? '';
+    const start = textarea?.selectionStart ?? value.length;
+    const end = textarea?.selectionEnd ?? value.length;
+    statementDrafts.edit(scope, activeLang, focusedField, value.slice(0, start) + snippet + value.slice(end));
+    if (textarea) window.requestAnimationFrame(() => { if (!textarea.isConnected) return; textarea.focus(); textarea.setSelectionRange(start + snippet.length, start + snippet.length); });
   };
 
-  const handleStartMultiLangSample = () => {
-    const viInfo = getPolygonLangInfo('vietnamese');
-    const enInfo = getPolygonLangInfo('english');
-    setStatements({
-      vietnamese: {
-        encoding: 'UTF-8',
-        name: viInfo?.starterTemplate.name || 'Tổng Hai Số',
-        legend:
-          viInfo?.starterTemplate.legend ||
-          'Cho hai số nguyên $a$ và $b$ ($1 \\le a, b \\le 10^9$). Hãy tính tổng $a + b$.',
-        input: viInfo?.starterTemplate.input || 'Một dòng chứa hai số nguyên $a$ và $b$.',
-        output: viInfo?.starterTemplate.output || 'In ra một số nguyên duy nhất là giá trị của $a + b$.',
-        notes: viInfo?.starterTemplate.notes || 'Trong ví dụ đầu tiên, $2 + 3 = 5$.',
-        interaction: '',
-        scoring: '',
-        tutorial: '',
-      },
-      english: {
-        encoding: 'UTF-8',
-        name: enInfo?.starterTemplate.name || 'A + B Problem',
-        legend:
-          enInfo?.starterTemplate.legend ||
-          'Given two integers $a$ and $b$ ($1 \\le a, b \\le 10^9$), compute $a + b$.',
-        input: enInfo?.starterTemplate.input || 'A single line containing two integers $a$ and $b$.',
-        output: enInfo?.starterTemplate.output || 'Print a single integer — the value of $a + b$.',
-        notes: enInfo?.starterTemplate.notes || 'In the first example, $2 + 3 = 5$.',
-        interaction: '',
-        scoring: '',
-        tutorial: '',
-      },
-    });
-    setSampleTests([{ input: '2 3', output: '5' }]);
-    setActiveLang('vietnamese');
-  };
-
-  const handleInsertLatex = (snippet: string) => {
-    if (!activeLang) return;
-    const el = fieldRefs.current[focusedField];
-    const currentVal = (currentStatement[focusedField] as string) || '';
-    if (el) {
-      const start = el.selectionStart ?? currentVal.length;
-      const end = el.selectionEnd ?? currentVal.length;
-      const next = currentVal.slice(0, start) + snippet + currentVal.slice(end);
-      updateCurrentField(focusedField, next);
-      window.requestAnimationFrame(() => {
-        el.focus();
-        const cursor = start + snippet.length;
-        el.setSelectionRange(cursor, cursor);
-      });
-    } else {
-      updateCurrentField(focusedField, currentVal + snippet);
+  const savePolygon = async (all = false) => {
+    const origin = statementDrafts.get(scope);
+    if (sourceMode !== 'polygon' || !activeProblemId || !activeProfile || origin.saving || origin.pushingAll) return;
+    const entries = all ? Object.entries(origin.statements) : origin.activeLang ? [[origin.activeLang, origin.statements[origin.activeLang]] as const] : [];
+    if (!entries.length) return;
+    for (const [lang, statement] of entries) {
+      if (!validateStatementName(statement.name ?? '').valid) { statementDrafts.patch(scope, { activeLang: lang }); toast.error(`[${lang}] Problem name must be non-empty single-line text.`); return; }
     }
-  };
-
-  const handleSaveToPolygon = async () => {
-    if (!activeProblemId || !activeLang) return;
-    if (!nameValidation.valid) {
-      toast.error(
-        nameValidation.reason === 'multiline'
-          ? 'Problem name must be a single line (no newlines allowed by Polygon).'
-          : `${t('statements.problemName')} ${t('common.required')}`
-      );
-      return;
-    }
-    setSaving(true);
+    const field = all ? 'pushingAll' : 'saving';
+    busy(scope, field, true);
     try {
-      await api.callPolygon('problem.saveStatement', {
-        problemId: activeProblemId,
-        lang: activeLang,
-        encoding: currentStatement.encoding || 'UTF-8',
-        name: currentStatement.name || '',
-        legend: currentStatement.legend || '',
-        input: currentStatement.input || '',
-        output: currentStatement.output || '',
-        interaction: currentStatement.interaction || '',
-        scoring: currentStatement.scoring || '',
-        notes: currentStatement.notes || '',
-        tutorial: currentStatement.tutorial || '',
-      });
-      updateProblemCache(activeProblemId, {
-        statements: {
-          ...(activeProblemBundle?.statements ?? {}),
-          ...statements,
-        },
-      });
-      toast.success(t('statements.statementSaved', { lang: activeLang }));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
+      await persistPolygonStatements(statementDrafts, scope, entries, profileIsCurrent,
+        (lang, statement) => api.callPolygon('problem.saveStatement', statementSaveParams(activeProblemId, lang, statement), activeProfile),
+        (lang, statement) => updateProblemCache(activeProblemId, { statements: { ...(cacheRef.current[activeProblemId]?.statements ?? {}), [lang]: statement } }));
+      if (profileIsCurrent()) toast.success(all ? t('statements.pushAllLanguages') : t('statements.statementSaved', { lang: origin.activeLang }));
+    } catch (error) { reportError(error); }
+    finally { busy(scope, field, false); }
   };
 
-  const handlePushAllLanguages = async () => {
-    if (!activeProblemId) return;
-    const entries = Object.entries(statements);
-    if (entries.length === 0) return;
-
-    for (const [lang, st] of entries) {
-      const check = validateStatementName(st.name ?? '');
-      if (!check.valid) {
-        setActiveLang(lang);
-        toast.error(`[${lang}] Problem name must be non-empty single-line text.`);
-        return;
-      }
-    }
-
-    setPushingAll(true);
+  const saveWorkspace = async () => {
+    const origin = statementDrafts.get(scope);
+    if (!origin.activeLang || origin.saving || origin.pushingAll) return;
+    const snapshot = origin.statements;
+    busy(scope, 'saving', true);
     try {
-      let okCount = 0;
-      for (const [lang, st] of entries) {
-        await api.callPolygon('problem.saveStatement', {
-          problemId: activeProblemId,
-          lang,
-          encoding: st.encoding || 'UTF-8',
-          name: st.name || '',
-          legend: st.legend || '',
-          input: st.input || '',
-          output: st.output || '',
-          interaction: st.interaction || '',
-          scoring: st.scoring || '',
-          notes: st.notes || '',
-          tutorial: st.tutorial || '',
-        });
-        okCount++;
+      const workspace = await api.getWorkspace(workspaceDir || undefined);
+      const base = workspace.exists && workspace.project ? workspace.project : (await api.initWorkspace({ dir: workspaceDir || undefined, name: snapshot[origin.activeLang]?.name || 'my-problem', languages: Object.keys(snapshot) })).project;
+      const normalized = Object.fromEntries(Object.entries(snapshot).map(([lang, statement]) => [lang, { ...statement, lang, encoding: statement.encoding || 'UTF-8', name: statement.name ?? '', legend: statement.legend ?? '', input: statement.input ?? '', output: statement.output ?? '' }]));
+      const saved = await api.saveWorkspace({ dir: workspaceDir || undefined, project: { ...base, ...(sourceMode === 'polygon' && activeProblemId ? { problemId: activeProblemId } : {}), statements: normalized } });
+      if (sourceMode === 'workspace') {
+        for (const [lang, statement] of Object.entries(snapshot)) statementDrafts.acknowledge(scope, lang, statement);
       }
-      updateProblemCache(activeProblemId, {
-        statements: {
-          ...(activeProblemBundle?.statements ?? {}),
-          ...statements,
-        },
-      });
-      toast.success(
-        `${t('statements.pushAllLanguages')}: ${okCount}/${entries.length} ${t('common.success')}`
-      );
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setPushingAll(false);
-    }
-  };
-
-  const handleSaveToWorkspace = async () => {
-    setSaving(true);
-    try {
-      let baseProject = workspaceProject;
-      if (!baseProject) {
-        const ws = await api.getWorkspace(workspaceDir || undefined);
-        if (ws.exists && ws.project) {
-          baseProject = ws.project;
-        } else {
-          const created = await api.initWorkspace({
-            dir: workspaceDir || undefined,
-            name: currentStatement.name || 'my-problem',
-            languages: Object.keys(statements).length > 0 ? Object.keys(statements) : ['english'],
-          });
-          baseProject = created.project;
-        }
-      }
-      const normalizedStatements: ProblemWorkspace['statements'] = {};
-      for (const [lang, st] of Object.entries(statements)) {
-        normalizedStatements[lang] = {
-          lang,
-          encoding: st.encoding || 'UTF-8',
-          name: st.name || '',
-          legend: st.legend || '',
-          input: st.input || '',
-          output: st.output || '',
-          interaction: st.interaction || '',
-          scoring: st.scoring || '',
-          notes: st.notes || '',
-          tutorial: st.tutorial || '',
-        };
-      }
-      const updated: ProblemWorkspace = {
-        ...baseProject,
-        problemId: activeProblemId ?? baseProject.problemId,
-        statements: normalizedStatements,
-      };
-      const saved = await api.saveWorkspace({
-        dir: workspaceDir || undefined,
-        project: updated,
-      });
-      setWorkspaceProject(saved.project);
+      statementDrafts.hydrate(workspaceKey, { statements: saved.project.statements, workspaceProject: saved.project, hydrated: true });
       toast.success(t('workspace.savedLocal'));
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSaving(false);
-    }
+    } catch (error) { reportError(error); }
+    finally { busy(scope, 'saving', false); }
   };
 
-  const uploadResourceFiles = async (files: FileList | File[]) => {
+  const uploadResources = async (files: FileList | File[]) => {
     const list = Array.from(files);
-    if (list.length === 0) return;
-    setUploadingResource(true);
+    if (!list.length || !canWrite || statementDrafts.get(scope).uploadingResource) return;
+    busy(scope, 'uploadingResource', true);
     try {
       for (const file of list) {
         if (sourceMode === 'polygon' && activeProblemId) {
-          await api.uploadPolygonFile('problem.saveStatementResource', {
-            file,
-            fileField: 'file',
-            params: {
-              problemId: activeProblemId,
-              name: file.name,
-            },
-          });
-        } else {
-          await api.uploadWorkspaceResource({
-            file,
-            dir: workspaceDir || undefined,
-            name: file.name,
-          });
-        }
+          if (!profileIsCurrent()) throw new Error('Polygon profile changed. Remaining resources were not uploaded.');
+          await api.uploadPolygonFile('problem.saveStatementResource', { file, fileField: 'file', params: { problemId: activeProblemId, name: file.name }, profile: activeProfile! });
+        } else await api.uploadWorkspaceResource({ file, dir: workspaceDir || undefined, name: file.name });
       }
+      if (sourceMode === 'polygon' && activeProblemId && profileIsCurrent()) {
+        const uploaded = await api.callPolygon<PolygonFile[]>('problem.statementResources', { problemId: activeProblemId }, activeProfile!);
+        if (!profileIsCurrent()) return;
+        statementDrafts.patch(scope, { resources: uploaded });
+        if (profileIsCurrent()) updateProblemCache(activeProblemId, { statementResources: uploaded });
+      } else if (sourceMode === 'workspace') await loadFromWorkspace();
       toast.success(`${list.length} resource(s) uploaded.`);
-      if (sourceMode === 'polygon') {
-        await loadFromPolygon();
-      } else {
-        await loadFromWorkspace();
-      }
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
-    } finally {
-      setUploadingResource(false);
-    }
+    } catch (error) { reportError(error); }
+    finally { busy(scope, 'uploadingResource', false); }
   };
 
-  const activeLangInfo = activeLang ? getPolygonLangInfo(activeLang) : undefined;
-  const previewLabels = getPreviewLabels(activeLang || 'english');
-  const isRtl = Boolean(activeLangInfo?.rtl);
-
-  const isPrefetchingActive =
-    sourceMode === 'polygon' &&
-    Boolean(activeProblemId) &&
-    (loading ||
-      (Boolean(problemPrefetchState?.loading) &&
-        problemPrefetchState?.problemId === activeProblemId));
-
-  // Fetch-first, compile-after deferred KaTeX preview with 0ms LRU cache + 150ms typing debounce
-  const previewCacheKey = useMemo(
-    () => buildPreviewCacheKey(currentStatement),
-    [
-      currentStatement.legend,
-      currentStatement.input,
-      currentStatement.output,
-      currentStatement.interaction,
-      currentStatement.scoring,
-      currentStatement.notes,
-      currentStatement.tutorial,
-    ]
-  );
-
-  const [renderedPreview, setRenderedPreview] = useState<RenderedStatementHtml>(() => {
-    return getCachedPreviewHtml(previewCacheKey) ?? EMPTY_RENDERED_HTML;
-  });
-  const [compilingPreview, setCompilingPreview] = useState(false);
-  const lastCompiledLangRef = useRef<string>(activeLang);
-
-  useEffect(() => {
-    // Do NOT compile KaTeX synchronously while fetching — keep fetch pipeline & main thread 100% free!
-    if (isPrefetchingActive) {
-      return;
-    }
-
-    if (!activeLang) {
-      setRenderedPreview(EMPTY_RENDERED_HTML);
-      setCompilingPreview(false);
-      return;
-    }
-
-    // 0ms instant LRU cache hit when switching languages (vi <-> en <-> zh) or returning
-    const cached = getCachedPreviewHtml(previewCacheKey);
-    if (cached) {
-      lastCompiledLangRef.current = activeLang;
-      setRenderedPreview(cached);
-      setCompilingPreview(false);
-      return;
-    }
-
-    // Immediate non-blocking rAF pass on language switch / post-fetch;
-    // 150ms debounce while actively editing the same language so typing stays 60fps!
-    const isTypingInSameLang = lastCompiledLangRef.current === activeLang;
-    const delayMs = isTypingInSameLang ? 150 : 0;
-
-    let cancelled = false;
-    let rafId: number | null = null;
-    setCompilingPreview(true);
-
-    const timerId = window.setTimeout(() => {
-      rafId = window.requestAnimationFrame(() => {
-        if (cancelled) return;
-        const compiled = compileStatementHtml(currentStatement);
-        setCachedPreviewHtml(previewCacheKey, compiled);
-        lastCompiledLangRef.current = activeLang;
-        setRenderedPreview(compiled);
-        setCompilingPreview(false);
-      });
-    }, delayMs);
-
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timerId);
-      if (rafId !== null) {
-        window.cancelAnimationFrame(rafId);
-      }
-    };
-  }, [isPrefetchingActive, activeLang, previewCacheKey]);
-
-  const filteredModalLanguages = useMemo(() => {
-    const q = langSearch.trim().toLowerCase();
-    if (!q) return polygonLanguages;
-    return polygonLanguages.filter(
-      (l) =>
-        l.polygonLang.toLowerCase().includes(q) ||
-        l.englishName.toLowerCase().includes(q) ||
-        l.nativeName.toLowerCase().includes(q) ||
-        l.isoCode.toLowerCase().includes(q)
-    );
-  }, [langSearch, polygonLanguages]);
-
-  if (sourceMode === 'polygon' && !activeProblemId) {
-    return (
-      <div className="space-y-5">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2.5">
-            <FileText className="w-6 h-6 text-indigo-500" />
-            {t('statements.title')}
-          </h1>
-          <button
-            type="button"
-            onClick={() => setSourceMode('workspace')}
-            className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl border border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300 hover:bg-indigo-500/20"
-          >
-            <FolderGit2 className="w-4 h-4" />
-            <span>{t('nav.workspace')}</span>
-          </button>
-        </div>
-        <EmptyProblemState />
-      </div>
-    );
-  }
-
-  const openLangs = Object.keys(statements);
-
-  const editorFieldSpecs: Array<{
-    key: EditorFieldKey;
-    label: string;
-    rows: number;
-    section: Exclude<SectionFocus, 'all' | 'resources'>;
-  }> = [
-    { key: 'legend', label: t('statements.legend'), rows: 7, section: 'legend' },
-    { key: 'input', label: t('statements.inputFormat'), rows: 5, section: 'io' },
-    { key: 'output', label: t('statements.outputFormat'), rows: 4, section: 'io' },
-    { key: 'interaction', label: t('statements.interaction'), rows: 4, section: 'interaction' },
-    { key: 'scoring', label: t('statements.scoring'), rows: 4, section: 'interaction' },
-    { key: 'notes', label: t('statements.notes'), rows: 4, section: 'notes' },
-    { key: 'tutorial', label: t('statements.tutorial'), rows: 5, section: 'notes' },
+  const fields: Array<{ key: EditorFieldKey; label: string }> = [
+    { key: 'legend', label: t('statements.legend') }, { key: 'input', label: t('statements.inputFormat') },
+    { key: 'output', label: t('statements.outputFormat') }, { key: 'interaction', label: t('statements.interaction') },
+    { key: 'scoring', label: t('statements.scoring') }, { key: 'notes', label: t('statements.notes') }, { key: 'tutorial', label: t('statements.tutorial') },
   ];
-
-  const visibleFields =
-    sectionFocus === 'all'
-      ? editorFieldSpecs
-      : sectionFocus === 'resources'
-        ? []
-        : editorFieldSpecs.filter((f) => f.section === sectionFocus);
-
-  const sectionPills: Array<{ id: SectionFocus; label: string }> = [
-    { id: 'all', label: t('common.all') },
-    { id: 'legend', label: t('statements.legend') },
-    { id: 'io', label: 'Input / Output' },
-    { id: 'interaction', label: `${t('statements.interaction')} / ${t('statements.scoring')}` },
-    { id: 'notes', label: `${t('statements.notes')} & ${t('statements.tutorial')}` },
-    { id: 'resources', label: `${t('statements.resources')} (${resources.length})` },
-  ];
-
+  const filteredLanguages = useMemo(() => {
+    const query = languageSearch.trim().toLowerCase();
+    return polygonLanguages.filter((language) => [language.polygonLang, language.nativeName, language.englishName, language.isoCode].some((value) => value.toLowerCase().includes(query)));
+  }, [languageSearch, polygonLanguages]);
   return (
-    <div className="space-y-5">
-      {/* Page Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2.5 text-slate-900 dark:text-white">
-            <FileText className="w-6 h-6 text-indigo-500" />
-            <span>{t('statements.title')}</span>
-            {sourceMode === 'polygon' && activeProblemBundle?.statements && (
-              <Badge tone="emerald">
-                <Zap className="w-3 h-3" />
-                <span>{t.raw('common.instantCache')}</span>
-              </Badge>
-            )}
-          </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
-            {t('statements.utf8Notice')}
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          {/* Source Toggle */}
-          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 text-sm shadow-sm dark:shadow-none">
-            <button
-              type="button"
-              onClick={() => setSourceMode('polygon')}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors',
-                sourceMode === 'polygon'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              )}
-            >
-              <Globe className="w-4 h-4" />
-              <span>Polygon {activeProblemId ? `#${activeProblemId}` : ''}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setSourceMode('workspace')}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors',
-                sourceMode === 'workspace'
-                  ? 'bg-indigo-600 text-white'
-                  : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-              )}
-            >
-              <FolderGit2 className="w-4 h-4" />
-              <span>{t('nav.workspace')}</span>
-            </button>
-          </div>
-
-          {/* Layout Toggle: Editor / Split / Preview */}
-          <div className="inline-flex rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 p-1 text-sm shadow-sm dark:shadow-none">
-            <button
-              type="button"
-              onClick={() => setViewMode('editor')}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors',
-                viewMode === 'editor'
-                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                  : 'text-slate-600 dark:text-slate-300'
-              )}
-            >
-              <PenLine className="w-4 h-4" />
-              <span>{t('statements.editorOnly')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('split')}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors',
-                viewMode === 'split'
-                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                  : 'text-slate-600 dark:text-slate-300'
-              )}
-            >
-              <Columns2 className="w-4 h-4" />
-              <span>{t('statements.splitView')}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setViewMode('preview')}
-              className={cn(
-                'inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg font-medium transition-colors',
-                viewMode === 'preview'
-                  ? 'bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-900'
-                  : 'text-slate-600 dark:text-slate-300'
-              )}
-            >
-              <Eye className="w-4 h-4" />
-              <span>{t('statements.previewOnly')}</span>
-            </button>
-          </div>
-
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() =>
-              void (sourceMode === 'polygon' ? loadFromPolygon() : loadFromWorkspace())
-            }
-            className="h-10 w-10 inline-flex items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-            title={t('common.refresh')}
-          >
-            <RefreshCw className={cn('w-4 h-4', loading && 'animate-spin')} />
-          </button>
-        </div>
+    <div className="space-y-3 text-slate-900 dark:text-slate-100">
+      <div className="flex items-baseline justify-between gap-3">
+        <h1 className="flex items-center gap-2 text-xl font-semibold tracking-tight"><FileText className="h-5 w-5 text-slate-500" />{t('statements.title')}</h1>
+        <span className="text-xs text-slate-500" role="status">{dirty ? t.raw('common.unsavedChanges') : draft.hydrated ? t.raw('statements.savedDraft') : t.raw('common.fetching')}</span>
       </div>
-
-      {/* Clean Single-Row Language Tabs + Add Language Modal Trigger + Save Actions */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-3.5 shadow-sm dark:shadow-none flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          {openLangs.map((lang) => {
-            const info = getPolygonLangInfo(lang);
-            const selected = activeLang === lang;
-            return (
-              <button
-                key={lang}
-                type="button"
-                onClick={() => setActiveLang(lang)}
-                className={cn(
-                  'inline-flex items-center gap-2 px-4 py-2 rounded-xl text-sm font-semibold border transition-all',
-                  selected
-                    ? 'bg-indigo-600 text-white border-indigo-600 shadow-sm'
-                    : 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:border-indigo-400'
-                )}
-              >
-                <span>{info?.nativeName || lang}</span>
-                <span
-                  className={cn(
-                    'font-mono text-xs',
-                    selected ? 'text-indigo-200' : 'text-slate-500 dark:text-slate-400'
-                  )}
-                >
-                  {info?.isoCode?.toUpperCase() || lang}
-                </span>
-              </button>
-            );
-          })}
-
-          <button
-            type="button"
-            onClick={() => {
-              setLangSearch('');
-              setAddLangModalOpen(true);
-            }}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-sm font-semibold border border-dashed border-indigo-400 dark:border-indigo-500/60 text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-500/10 hover:bg-indigo-50 dark:hover:bg-indigo-500/20 transition-colors"
-          >
-            <Plus className="w-4 h-4" />
-            <span>{t('statements.addLanguage')}</span>
-          </button>
-        </div>
-
-        {/* Save Actions */}
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={saving || !activeLang}
-            onClick={() => void handleSaveToWorkspace()}
-            className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 disabled:opacity-50 transition-colors"
-          >
-            <Save className="w-4 h-4 text-emerald-500" />
-            <span>{t('statements.saveToWorkspace')}</span>
-          </button>
-          {activeProblemId && (
-            <>
-              <button
-                type="button"
-                disabled={saving || !activeLang || !nameValidation.valid}
-                onClick={() => void handleSaveToPolygon()}
-                className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 transition-colors shadow-sm"
-              >
-                {saving ? (
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                ) : (
-                  <Send className="w-4 h-4" />
-                )}
-                <span>{t('statements.saveToPolygon')}</span>
-              </button>
-              {openLangs.length > 1 && (
-                <button
-                  type="button"
-                  disabled={pushingAll}
-                  onClick={() => void handlePushAllLanguages()}
-                  className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors shadow-sm"
-                >
-                  {pushingAll ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : (
-                    <CloudUpload className="w-4 h-4" />
-                  )}
-                  <span>{t('statements.pushAllLanguages')}</span>
-                </button>
-              )}
-            </>
-          )}
-        </div>
+      <div role="toolbar" aria-label={t.raw('statements.tools')} className="flex flex-wrap items-center gap-1 border-y border-slate-200 py-2 dark:border-slate-800">
+        <select aria-label={t.raw('statements.source')} value={sourceMode} onChange={(event) => setSourceMode(event.target.value as 'polygon' | 'workspace')} className={TOOL_SELECT}>
+          <option value="polygon">Polygon{activeProblemId ? ` #${activeProblemId}` : ''}</option><option value="workspace">{t('nav.workspace')}</option>
+        </select>
+        <select aria-label={t.raw('statements.language')} value={activeLang} disabled={!openLanguages.length} onChange={(event) => statementDrafts.patch(scope, { activeLang: event.target.value })} className={cn(TOOL_SELECT, 'max-w-44')}>
+          {!openLanguages.length && <option value="">{t('statements.addLanguage')}</option>}
+          {openLanguages.map((lang) => <option key={lang} value={lang}>{getPolygonLangInfo(lang)?.nativeName || lang}{draft.dirtyFields[lang]?.length ? ' *' : ''}</option>)}
+        </select>
+        <button type="button" disabled={!canWrite} onClick={() => setAddLanguageOpen(true)} className={TOOL_BUTTON} title={t('statements.addLanguage')} aria-label={t('statements.addLanguage')}><Plus className="h-4 w-4" /></button>
+        <button type="button" disabled={loading || !canWrite} onClick={() => void (sourceMode === 'polygon' ? loadFromPolygon() : loadFromWorkspace())} className={TOOL_BUTTON} title={t('common.refresh')} aria-label={t('common.refresh')}><RefreshCw className={cn('h-3.5 w-3.5', loading && 'animate-spin')} /></button>
+        <span className="mx-1 h-5 border-l border-slate-200 dark:border-slate-700" />
+        {([['editor', FileText, t('statements.editorOnly')], ['split', Columns2, t('statements.splitView')], ['preview', Eye, t('statements.previewOnly')]] as const).map(([mode, Icon, label]) => <button type="button" key={mode} onClick={() => setViewMode(mode)} title={label} aria-label={label} aria-pressed={viewMode === mode} className={cn(TOOL_BUTTON, viewMode === mode && 'bg-slate-100 dark:bg-slate-800')}><Icon className="h-3.5 w-3.5" /></button>)}
+        <span className="flex-1" />
+        <button type="button" disabled={saving || pushingAll || !activeLang} onClick={() => void saveWorkspace()} className={TOOL_BUTTON}><Save className="h-3.5 w-3.5" />{t('statements.saveToWorkspace')}</button>
+        {sourceMode === 'polygon' && <button type="button" disabled={!canWrite || saving || pushingAll || !activeLang || !nameValidation.valid} onClick={() => void savePolygon()} className={cn(TOOL_BUTTON, 'bg-slate-900 text-white hover:bg-slate-700 dark:bg-slate-200 dark:text-slate-950 dark:hover:bg-white')}>{saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}{t('statements.saveToPolygon')}</button>}
+        {sourceMode === 'polygon' && openLanguages.length > 1 && <button type="button" disabled={!canWrite || saving || pushingAll} onClick={() => void savePolygon(true)} className={TOOL_BUTTON}>{pushingAll && <Loader2 className="h-3.5 w-3.5 animate-spin" />}{t('statements.pushAllLanguages')}</button>}
       </div>
-
-      {/* Empty Statement Call-to-Action or Centered Prefetch Spinner */}
-      {(loading ||
-        (sourceMode === 'polygon' &&
-          problemPrefetchState?.loading &&
-          problemPrefetchState.problemId === activeProblemId &&
-          openLangs.length === 0)) ? (
-        <FetchingCard
-          title={
-            problemPrefetchState?.loading && activeProblemId
-              ? t.raw('problems.fetchingProblem', {
-                  id: activeProblemId,
-                  loaded: problemPrefetchState.loadedCount,
-                  total: problemPrefetchState.totalCount,
-                })
-              : t.raw('common.fetching')
-          }
-          subtitle={t('statements.utf8Notice')}
-          progress={
-            problemPrefetchState?.loading
-              ? {
-                  loaded: problemPrefetchState.loadedCount,
-                  total: problemPrefetchState.totalCount,
-                }
-              : undefined
-          }
-        />
-      ) : !activeLang ? (
-        <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-12 text-center shadow-sm dark:shadow-none">
-          <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 text-indigo-500 flex items-center justify-center mx-auto mb-4">
-            <BookOpen className="w-7 h-7" />
-          </div>
-          <h2 className="text-lg font-bold text-slate-900 dark:text-white mb-1.5">
-            {t('statements.noLanguages')}
-          </h2>
-          <p className="text-sm text-slate-600 dark:text-slate-300 max-w-lg mx-auto mb-6 leading-relaxed">
-            {t('statements.utf8Notice')}
-          </p>
-          <div className="flex flex-wrap items-center justify-center gap-3">
-            <button
-              type="button"
-              onClick={handleStartMultiLangSample}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm"
-            >
-              <Sparkles className="w-4 h-4" />
-              <span>Tiếng Việt + English Starter</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setAddLangModalOpen(true)}
-              className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
-            >
-              <Plus className="w-4 h-4" />
-              <span>{t('statements.addLanguage')}</span>
-            </button>
-          </div>
+      {!activeLang ? (
+        <div className="flex min-h-80 flex-col items-center justify-center gap-3 border-b border-slate-200 text-center dark:border-slate-800">
+          {fetching && canWrite ? <Loader2 className="h-5 w-5 animate-spin text-slate-500" /> : <FileText className="h-7 w-7 text-slate-400" />}
+          <p className="text-sm text-slate-500">{sourceMode === 'polygon' && !activeProblemId ? 'Select a problem to edit its statement.' : fetching && canWrite ? t.raw('common.fetching') : t('statements.noStatements')}</p>
+          {canWrite && !loading && <button type="button" onClick={() => setAddLanguageOpen(true)} className={cn(TOOL_BUTTON, 'border border-slate-300 dark:border-slate-700')}><Plus className="h-4 w-4" />{t('statements.addLanguage')}</button>}
         </div>
       ) : (
-        /* Split-Pane Editor & Codeforces Paper Preview */
-        <div
-          className={cn(
-            'grid gap-5 items-start',
-            viewMode === 'split' ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'
-          )}
-        >
-          {/* Left Pane: Structured Editor with Section Focus Pills */}
-          {viewMode !== 'preview' && (
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none flex flex-col overflow-hidden">
-              {/* Section Focus Pills */}
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 flex flex-wrap items-center gap-1.5">
-                {sectionPills.map((pill) => {
-                  const active = sectionFocus === pill.id;
-                  return (
-                    <button
-                      key={pill.id}
-                      type="button"
-                      onClick={() => setSectionFocus(pill.id)}
-                      className={cn(
-                        'px-3 py-1.5 text-xs font-semibold rounded-lg transition-colors',
-                        active
-                          ? 'bg-indigo-600 text-white shadow-sm'
-                          : 'text-slate-600 dark:text-slate-300 hover:bg-slate-200/70 dark:hover:bg-slate-700'
-                      )}
-                    >
-                      {pill.label}
-                    </button>
-                  );
-                })}
-              </div>
-
-              {/* LaTeX Helper Toolbar */}
-              {sectionFocus !== 'resources' && (
-                <div className="px-4 py-2.5 border-b border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-wrap items-center gap-1.5">
-                  <span className="text-xs font-semibold text-slate-500 dark:text-slate-400 mr-1">
-                    {t('statements.insertLatex')}:
-                  </span>
-                  {LATEX_SNIPPETS.map((sn) => (
-                    <button
-                      key={sn.label}
-                      type="button"
-                      title={sn.title}
-                      onClick={() => handleInsertLatex(sn.insert)}
-                      className="px-2.5 py-1 text-xs font-mono font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 hover:border-indigo-500 hover:text-indigo-600 dark:hover:text-indigo-300 transition-colors"
-                    >
-                      {sn.label}
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="p-5 space-y-5 overflow-y-auto max-h-[74vh]">
-                {sectionFocus === 'resources' ? (
-                  /* Integrated Resources Panel */
-                  <div
-                    onDragOver={(e) => {
-                      e.preventDefault();
-                      setDragOver(true);
-                    }}
-                    onDragLeave={() => setDragOver(false)}
-                    onDrop={(e) => {
-                      e.preventDefault();
-                      setDragOver(false);
-                      if (e.dataTransfer.files?.length) {
-                        void uploadResourceFiles(e.dataTransfer.files);
-                      }
-                    }}
-                    className={cn(
-                      'rounded-xl border-2 border-dashed p-5 transition-colors space-y-4',
-                      dragOver
-                        ? 'border-indigo-500 bg-indigo-500/10'
-                        : 'border-slate-300 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50'
-                    )}
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2">
-                        <ImageIcon className="w-5 h-5 text-indigo-500" />
-                        <h3 className="text-base font-semibold">{t('statements.resources')}</h3>
-                        <Badge tone="neutral">{resources.length}</Badge>
-                      </div>
-                      <label className="inline-flex items-center gap-2 px-4 py-2 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white cursor-pointer">
-                        {uploadingResource ? (
-                          <Loader2 className="w-4 h-4 animate-spin" />
-                        ) : (
-                          <Upload className="w-4 h-4" />
-                        )}
-                        <span>{t('statements.uploadResource')}</span>
-                        <input
-                          type="file"
-                          multiple
-                          className="hidden"
-                          onChange={(e) => {
-                            if (e.target.files?.length) void uploadResourceFiles(e.target.files);
-                            e.target.value = '';
-                          }}
-                        />
-                      </label>
-                    </div>
-
-                    {resources.length === 0 ? (
-                      <div className="py-8 text-center text-sm text-slate-500 dark:text-slate-400">
-                        {t('statements.noResources')} (Drag &amp; drop PNG, JPG, SVG, PDF)
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        {resources.map((res) => {
-                          const snippet = `\\includegraphics{${res.name}}`;
-                          return (
-                            <div
-                              key={res.name}
-                              className="flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-sm"
-                            >
-                              <div className="min-w-0">
-                                <div className="font-mono font-semibold truncate">{res.name}</div>
-                                {res.length > 0 && (
-                                  <div className="text-xs text-slate-500 dark:text-slate-400">
-                                    {formatBytes(res.length)}
-                                  </div>
-                                )}
-                              </div>
-                              <div className="flex items-center gap-1.5 shrink-0">
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    handleInsertLatex(snippet);
-                                    setSectionFocus('legend');
-                                  }}
-                                  className="px-2.5 py-1 text-xs font-semibold rounded-lg border border-indigo-500/40 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-500/10"
-                                >
-                                  + TeX
-                                </button>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    void copyToClipboard(snippet);
-                                    toast.success(`${t('common.copied')}: ${snippet}`);
-                                  }}
-                                  className="p-1.5 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500"
-                                  title={t('statements.copyIncludeGraphics')}
-                                >
-                                  <Copy className="w-4 h-4" />
-                                </button>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                ) : (
-                  <>
-                    {/* Problem Title + Encoding */}
-                    <div className="grid grid-cols-1 sm:grid-cols-4 gap-3.5">
-                      <div className="sm:col-span-3">
-                        <label className="block text-sm font-semibold text-slate-800 dark:text-slate-200 mb-1.5">
-                          {t('statements.problemName')}
-                        </label>
-                        <input
-                          type="text"
-                          value={currentStatement.name ?? ''}
-                          onChange={(e) => updateCurrentField('name', e.target.value)}
-                          placeholder="A + B Problem"
-                          className={cn(
-                            'w-full h-11 px-3.5 text-base font-semibold rounded-xl border bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2',
-                            !nameValidation.valid && currentStatement.name
-                              ? 'border-rose-500 focus:ring-rose-500/40'
-                              : 'border-slate-300 dark:border-slate-700 focus:ring-indigo-500/40 focus:border-indigo-500'
-                          )}
-                        />
-                        {nameValidation.reason === 'multiline' && (
-                          <p className="text-xs text-rose-500 flex items-center gap-1.5 mt-1.5">
-                            <AlertTriangle className="w-4 h-4 shrink-0" />
-                            Polygon requires single-line problem names.
-                          </p>
-                        )}
-                      </div>
-                      <div>
-                        <label className="block text-sm font-semibold text-slate-800 dark:text-slate-200 mb-1.5">
-                          {t('statements.encoding')}
-                        </label>
-                        <input
-                          type="text"
-                          value={currentStatement.encoding || 'UTF-8'}
-                          onChange={(e) => updateCurrentField('encoding', e.target.value)}
-                          className="w-full h-11 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
-                        />
-                      </div>
-                    </div>
-
-                    {/* Focused Statement Textareas */}
-                    {visibleFields.map((field) => (
-                      <div key={field.key}>
-                        <div className="flex items-center justify-between mb-1.5">
-                          <label className="text-sm font-semibold text-slate-800 dark:text-slate-200">
-                            {field.label}
-                          </label>
-                          {focusedField === field.key && (
-                            <Badge tone="indigo">Active</Badge>
-                          )}
-                        </div>
-                        <textarea
-                          ref={(el) => {
-                            fieldRefs.current[field.key] = el;
-                          }}
-                          rows={sectionFocus === 'all' ? field.rows : field.rows + 4}
-                          value={(currentStatement[field.key] as string) ?? ''}
-                          onFocus={() => setFocusedField(field.key)}
-                          onChange={(e) => updateCurrentField(field.key, e.target.value)}
-                          dir={isRtl ? 'rtl' : 'ltr'}
-                          className="w-full p-3.5 text-[14.5px] font-mono leading-relaxed rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 resize-y"
-                        />
-                      </div>
-                    ))}
-                  </>
-                )}
-              </div>
+        <div className={cn('grid min-h-[65vh] gap-0 overflow-hidden border border-slate-200 dark:border-slate-800', viewMode === 'split' ? 'grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]' : 'grid-cols-1')}>
+          {viewMode !== 'preview' && <div className={cn('min-w-0', viewMode === 'split' && 'border-b border-slate-200 lg:border-b-0 lg:border-r dark:border-slate-800')}>
+            <div className="flex flex-wrap gap-1 border-b border-slate-200 p-2 dark:border-slate-800" aria-label="Statement sections">
+              {[{ key: 'all' as const, label: 'All' }, ...fields, { key: 'resources' as const, label: t('statements.resources') }].map((item) => <button key={item.key} type="button" aria-pressed={section === item.key} onClick={() => setSection(item.key)} className={cn(TOOL_BUTTON, 'h-7 px-2', section === item.key && 'bg-slate-100 dark:bg-slate-800')}>{item.label}</button>)}
             </div>
-          )}
-
-          {/* Right Pane: Codeforces / LaTeX Paper Live Preview */}
-          {viewMode !== 'editor' && (
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none flex flex-col overflow-hidden">
-              <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-800/50 flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Eye className="w-4 h-4 text-emerald-500" />
-                  <span className="text-sm font-semibold text-slate-900 dark:text-white">
-                    {t('statements.livePreview')}
-                  </span>
-                  <Badge tone="indigo">
-                    {activeLangInfo?.nativeName || activeLang}
-                  </Badge>
+            <div className="space-y-3 p-3">
+              {section !== 'resources' && <>
+                <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-2">
+                  <label className="space-y-1 text-xs font-medium">{t('statements.problemName')}<input className={INPUT} value={currentStatement.name ?? ''} disabled={!canWrite} aria-invalid={!nameValidation.valid} onChange={(event) => statementDrafts.edit(scope, activeLang, 'name', event.target.value)} /></label>
+                  <label className="space-y-1 text-xs font-medium">{t('statements.encoding')}<input className={INPUT} value={currentStatement.encoding ?? 'UTF-8'} disabled={!canWrite} onChange={(event) => statementDrafts.edit(scope, activeLang, 'encoding', event.target.value)} /></label>
                 </div>
-
-                {/* Paper Light vs Dark Reading Surface toggle */}
-                <button
-                  type="button"
-                  onClick={() => setPaperPreview((p) => !p)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-                >
-                  {paperPreview ? (
-                    <>
-                      <Sun className="w-3.5 h-3.5 text-amber-500" />
-                      <span>Paper</span>
-                    </>
-                  ) : (
-                    <>
-                      <Moon className="w-3.5 h-3.5 text-indigo-400" />
-                      <span>Dark Sheet</span>
-                    </>
-                  )}
-                </button>
-              </div>
-
-              <div
-                className={cn(
-                  'p-5 sm:p-6 overflow-y-auto max-h-[78vh]',
-                  paperPreview
-                    ? 'bg-slate-200/70 dark:bg-slate-950/80'
-                    : 'bg-slate-900'
-                )}
-              >
-                {isPrefetchingActive ? (
-                  <FetchingCard
-                    title={
-                      problemPrefetchState?.loading && activeProblemId
-                        ? t.raw('problems.fetchingProblem', {
-                            id: activeProblemId,
-                            loaded: problemPrefetchState.loadedCount,
-                            total: problemPrefetchState.totalCount,
-                          })
-                        : t.raw('common.fetching')
-                    }
-                    subtitle={t('statements.livePreview')}
-                    progress={
-                      problemPrefetchState?.loading
-                        ? {
-                            loaded: problemPrefetchState.loadedCount,
-                            total: problemPrefetchState.totalCount,
-                          }
-                        : undefined
-                    }
-                  />
-                ) : (
-                <article
-                  dir={isRtl ? 'rtl' : 'ltr'}
-                  className={cn(
-                    'polygon-preview rounded-xl p-6 sm:p-8 mx-auto max-w-[780px] transition-colors relative',
-                    paperPreview
-                      ? 'polygon-preview-paper bg-white text-slate-900 border border-slate-200 shadow-md'
-                      : 'bg-slate-900 text-slate-100 border border-slate-800'
-                  )}
-                >
-                  {compilingPreview && (
-                    <div className="mb-4 inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-indigo-50 dark:bg-indigo-500/20 text-indigo-700 dark:text-indigo-200 text-xs font-semibold">
-                      <DualRingSpinner size="sm" />
-                      <span>Rendering KaTeX...</span>
-                    </div>
-                  )}
-                  {/* Authentic Codeforces Problem Header */}
-                  <header
-                    className={cn(
-                      'text-center pb-5 mb-6 border-b',
-                      paperPreview ? 'border-slate-200' : 'border-slate-800'
-                    )}
-                  >
-                    <h2 className="text-2xl font-bold tracking-tight">
-                      {currentStatement.name || 'Untitled Problem'}
-                    </h2>
-                    <div
-                      className={cn(
-                        'mt-3 inline-grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-1 text-sm rounded-xl px-5 py-3 border text-left',
-                        paperPreview
-                          ? 'bg-slate-50 border-slate-200 text-slate-700'
-                          : 'bg-slate-950/70 border-slate-800 text-slate-300'
-                      )}
-                    >
-                      <div>
-                        <span className="font-semibold">{previewLabels.timeLimit}:</span>{' '}
-                        {(problemInfo.timeLimit / 1000).toFixed(
-                          problemInfo.timeLimit % 1000 === 0 ? 0 : 2
-                        )}{' '}
-                        {previewLabels.seconds}
-                      </div>
-                      <div>
-                        <span className="font-semibold">{previewLabels.memoryLimit}:</span>{' '}
-                        {problemInfo.memoryLimit} {previewLabels.megabytes}
-                      </div>
-                      <div>
-                        <span className="font-semibold">{previewLabels.inputFile}:</span>{' '}
-                        {problemInfo.inputFile === 'stdin'
-                          ? previewLabels.standardInput
-                          : problemInfo.inputFile}
-                      </div>
-                      <div>
-                        <span className="font-semibold">{previewLabels.outputFile}:</span>{' '}
-                        {problemInfo.outputFile === 'stdout'
-                          ? previewLabels.standardOutput
-                          : problemInfo.outputFile}
-                      </div>
-                    </div>
-                  </header>
-
-                  {/* Legend */}
-                  {renderedPreview.legend && (
-                    <div
-                      className="mb-6"
-                      dangerouslySetInnerHTML={{ __html: renderedPreview.legend }}
-                    />
-                  )}
-
-                  {/* Input */}
-                  {renderedPreview.input && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-2">{previewLabels.input}</h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.input }} />
-                    </section>
-                  )}
-
-                  {/* Output */}
-                  {renderedPreview.output && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-2">{previewLabels.output}</h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.output }} />
-                    </section>
-                  )}
-
-                  {/* Interaction */}
-                  {renderedPreview.interaction && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-2">{previewLabels.interaction}</h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.interaction }} />
-                    </section>
-                  )}
-
-                  {/* Scoring */}
-                  {renderedPreview.scoring && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-2">{previewLabels.scoring}</h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.scoring }} />
-                    </section>
-                  )}
-
-                  {/* Codeforces-Style Examples with Copy Button */}
-                  {sampleTests.length > 0 && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-3">{previewLabels.examples}</h3>
-                      <div className="space-y-4">
-                        {sampleTests.map((ex, i) => (
-                          <div
-                            key={i}
-                            className={cn(
-                              'rounded-xl border overflow-hidden text-sm',
-                              paperPreview
-                                ? 'border-slate-300'
-                                : 'border-slate-700'
-                            )}
-                          >
-                            <div
-                              className={cn(
-                                'px-3.5 py-2 font-semibold flex items-center justify-between border-b text-xs uppercase tracking-wider',
-                                paperPreview
-                                  ? 'bg-slate-100 border-slate-300 text-slate-700'
-                                  : 'bg-slate-800 border-slate-700 text-slate-200'
-                              )}
-                            >
-                              <span>{previewLabels.exampleInput}</span>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void copyToClipboard(ex.input);
-                                  toast.success(t('common.copied'));
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium normal-case"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                                <span>{t('common.copy')}</span>
-                              </button>
-                            </div>
-                            <pre
-                              className={cn(
-                                'p-3.5 font-mono text-sm leading-6 overflow-x-auto whitespace-pre-wrap',
-                                paperPreview
-                                  ? 'bg-slate-50 text-slate-900'
-                                  : 'bg-slate-950 text-slate-100'
-                              )}
-                            >
-                              {ex.input || ' '}
-                            </pre>
-
-                            <div
-                              className={cn(
-                                'px-3.5 py-2 font-semibold flex items-center justify-between border-y text-xs uppercase tracking-wider',
-                                paperPreview
-                                  ? 'bg-slate-100 border-slate-300 text-slate-700'
-                                  : 'bg-slate-800 border-slate-700 text-slate-200'
-                              )}
-                            >
-                              <span className="inline-flex items-center gap-2">
-                                <span>{previewLabels.exampleOutput}</span>
-                                {samplesLoading && !ex.output && <DualRingSpinner size="sm" />}
-                              </span>
-                              <button
-                                type="button"
-                                disabled={!ex.output}
-                                onClick={() => {
-                                  void copyToClipboard(ex.output);
-                                  toast.success(t('common.copied'));
-                                }}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded hover:bg-indigo-500/15 text-indigo-600 dark:text-indigo-300 font-medium normal-case disabled:opacity-40"
-                              >
-                                <Copy className="w-3.5 h-3.5" />
-                                <span>{t('common.copy')}</span>
-                              </button>
-                            </div>
-                            <pre
-                              className={cn(
-                                'p-3.5 font-mono text-sm leading-6 overflow-x-auto whitespace-pre-wrap',
-                                paperPreview
-                                  ? 'bg-slate-50 text-slate-900'
-                                  : 'bg-slate-950 text-slate-100'
-                              )}
-                            >
-                              {ex.output ? (
-                                ex.output
-                              ) : samplesLoading ? (
-                                <span className="italic text-slate-400">
-                                  {t.raw('common.fetching')}
-                                </span>
-                              ) : (
-                                <span className="italic text-slate-400">
-                                  (No output yet — set a MAIN solution or statement output override)
-                                </span>
-                              )}
-                            </pre>
-                          </div>
-                        ))}
-                      </div>
-                    </section>
-                  )}
-
-                  {/* Note */}
-                  {renderedPreview.notes && (
-                    <section className="mb-6">
-                      <h3 className="text-base font-bold mb-2">{previewLabels.note}</h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.notes }} />
-                    </section>
-                  )}
-
-                  {/* Tutorial */}
-                  {renderedPreview.tutorial && (
-                    <section
-                      className={cn(
-                        'pt-5 border-t border-dashed',
-                        paperPreview ? 'border-slate-300' : 'border-slate-700'
-                      )}
-                    >
-                      <h3 className="text-base font-bold mb-2 text-indigo-600 dark:text-indigo-400">
-                        {previewLabels.tutorial}
-                      </h3>
-                      <div dangerouslySetInnerHTML={{ __html: renderedPreview.tutorial }} />
-                    </section>
-                  )}
-                </article>
-                )}
-              </div>
+                {!nameValidation.valid && <p role="alert" className="flex items-center gap-1 text-xs text-amber-700 dark:text-amber-400"><AlertTriangle className="h-3.5 w-3.5 shrink-0" />{nameValidation.reason === 'multiline' ? t('statements.multilineError') : 'Problem title cannot be empty.'}</p>}
+                <div className="flex flex-wrap items-center gap-1" aria-label={t('statements.insertLatex')}>
+                  {([['Math', '$x$'], ['Bold', '\\bf{text}'], ['Code', '\\t{code}'], ['List', '\\begin{itemize}\n\\item Item\n\\end{itemize}'], ['Link', '\\url{https://example.com}']] as const).map(([label, snippet]) => <button type="button" key={label} disabled={!canWrite} onMouseDown={(event) => event.preventDefault()} onClick={() => insertLatex(snippet)} className={cn(TOOL_BUTTON, 'h-7 border border-slate-200 font-mono dark:border-slate-800')}>{label}</button>)}
+                  <span className="ml-auto text-[11px] text-slate-500">LaTeX / UTF-8</span>
+                </div>
+                {fields.filter((field) => section === 'all' || section === field.key).map((field) => <CodeEditor key={`${scope}:${activeLang}:${field.key}`} label={field.label} value={currentStatement[field.key] ?? ''} readOnly={!canWrite} minHeight={field.key === 'legend' ? '260px' : '140px'} textareaRef={(element) => { fieldRefs.current[field.key] = element; }} onFocus={() => setFocusedField(field.key)} onChange={(value) => statementDrafts.edit(scope, activeLang, field.key, value)} />)}
+              </>}
+              {section === 'resources' && <>
+                <div className="flex items-center justify-between gap-2">
+                  <h2 className="text-sm font-semibold">{t('statements.resources')}</h2>
+                  <label className={cn(TOOL_BUTTON, 'relative cursor-pointer', (!canWrite || uploadingResource) && 'pointer-events-none opacity-40')}>
+                    {uploadingResource ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}{t('statements.uploadResource')}
+                    <input type="file" multiple disabled={!canWrite || uploadingResource} aria-label={t('statements.uploadResource')} className="absolute inset-0 w-full cursor-pointer opacity-0" onChange={(event) => { if (event.target.files) void uploadResources(Array.from(event.target.files)); event.target.value = ''; }} />
+                  </label>
+                </div>
+                {!resources.length && <p className="py-6 text-sm text-slate-500">{t('statements.noResources')}</p>}
+                <ul className="divide-y divide-slate-200 dark:divide-slate-800">{resources.map((resource) => <li key={resource.name} className="flex items-center gap-2 py-2 text-xs">
+                  <ImageIcon className="h-4 w-4 shrink-0 text-slate-400" /><span className="min-w-0 flex-1 break-all font-mono">{resource.name}</span><span className="shrink-0 text-slate-500">{formatBytes(resource.length)}</span>
+                  <button type="button" aria-label={`${t('statements.copyIncludeGraphics')}: ${resource.name}`} className={TOOL_BUTTON} onClick={() => void copyToClipboard(`\\includegraphics{${resource.name}}`).catch(reportError)}><Copy className="h-3.5 w-3.5" /></button>
+                  <button type="button" className={TOOL_BUTTON} disabled={!canWrite} onClick={() => { insertLatex(`\\includegraphics{${resource.name}}`); setSection(focusedField); }}>{t('statements.insertLatex')}</button>
+                </li>)}</ul>
+              </>}
             </div>
-          )}
+          </div>}
+          {viewMode !== 'editor' && <div className="min-w-0 bg-slate-50/50 dark:bg-slate-950/40">
+            <div className="flex h-10 items-center justify-between border-b border-slate-200 px-3 text-xs dark:border-slate-800">
+              <span className="font-medium">{t('statements.livePreview')}</span>
+              <span role="status" className="flex items-center gap-1.5 text-slate-500">{(fetching || compiling) && <Loader2 className="h-3 w-3 animate-spin" />}{fetching ? t.raw('common.fetching') : compiling ? t.raw('statements.compiling') : 'LaTeX'}</span>
+            </div>
+            <StatementPreview title={currentStatement.name ?? ''} lang={previewLanguage?.isoCode} rtl={previewLanguage?.rtl} busy={fetching || compiling} info={info} labels={labels} rendered={renderedPreview} samples={sampleTests} copyLabel={t.raw('common.copy')} onCopy={(value) => void copyToClipboard(value).catch(reportError)} />
+          </div>}
         </div>
       )}
-
-      {/* Sleek Add Language Modal */}
-      <Modal
-        open={addLangModalOpen}
-        onClose={() => setAddLangModalOpen(false)}
-        title={t('statements.addLanguage')}
-        subtitle={t('statements.utf8Notice')}
-        size="md"
-      >
-        <div className="space-y-5">
-          {/* Starter Template Toggle */}
-          <label className="flex items-center gap-2.5 p-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950/60 cursor-pointer text-sm">
-            <input
-              type="checkbox"
-              checked={useStarter}
-              onChange={(e) => setUseStarter(e.target.checked)}
-              className="w-4 h-4 rounded text-indigo-600"
-            />
-            <span className="font-medium text-slate-800 dark:text-slate-200">
-              {t('statements.useStarterTemplate')}
-            </span>
-          </label>
-
-          {/* Popular Quick Presets */}
-          <div>
-            <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400 mb-2">
-              Quick Add
-            </div>
-            <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
-              {QUICK_STATEMENT_LANGUAGES.map((lang) => {
-                const info = getPolygonLangInfo(lang);
-                const already = Boolean(statements[lang]);
-                return (
-                  <button
-                    key={lang}
-                    type="button"
-                    onClick={() => handleAddLanguage(lang)}
-                    className={cn(
-                      'p-3 rounded-xl border text-left transition-colors',
-                      already
-                        ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
-                        : 'border-slate-200 dark:border-slate-700 hover:border-indigo-500 bg-white dark:bg-slate-950'
-                    )}
-                  >
-                    <div className="text-sm font-semibold">
-                      {already ? '✓ ' : '+ '}
-                      {info?.nativeName || lang}
-                    </div>
-                    <div className="text-xs font-mono text-slate-500 dark:text-slate-400 mt-0.5">
-                      {lang}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Searchable 24-Language List */}
-          <div>
-            <div className="relative mb-2.5">
-              <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={langSearch}
-                onChange={(e) => setLangSearch(e.target.value)}
-                placeholder={t('common.searchPlaceholder')}
-                className="w-full h-10 pl-10 pr-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
-              />
-            </div>
-
-            <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-200 dark:border-slate-700 divide-y divide-slate-200 dark:divide-slate-800">
-              {filteredModalLanguages.map((l) => {
-                const already = Boolean(statements[l.polygonLang]);
-                return (
-                  <button
-                    key={l.polygonLang}
-                    type="button"
-                    onClick={() => handleAddLanguage(l.polygonLang)}
-                    className="w-full px-3.5 py-2.5 text-left flex items-center justify-between hover:bg-indigo-50/50 dark:hover:bg-slate-800/70 text-sm transition-colors"
-                  >
-                    <div>
-                      <span className="font-semibold text-slate-900 dark:text-slate-100">
-                        {l.nativeName}
-                      </span>
-                      <span className="ml-2 text-slate-500 dark:text-slate-400">
-                        {l.englishName}
-                      </span>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <span className="font-mono text-xs text-slate-500 dark:text-slate-400">
-                        {l.polygonLang}
-                      </span>
-                      {already && <Badge tone="emerald">Added</Badge>}
-                    </div>
-                  </button>
-                );
-              })}
-            </div>
-          </div>
-
-          {/* Custom Language Fallback */}
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              handleAddLanguage(customLang);
-            }}
-            className="flex items-center gap-2 pt-2 border-t border-slate-200 dark:border-slate-800"
-          >
-            <input
-              type="text"
-              value={customLang}
-              onChange={(e) => setCustomLang(e.target.value)}
-              placeholder="Custom Polygon language code..."
-              className="flex-1 h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-            />
-            <button
-              type="submit"
-              disabled={!customLang.trim()}
-              className="h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-40"
-            >
-              {t('common.add')}
-            </button>
-          </form>
+      <Modal open={addLanguageOpen} onClose={() => setAddLanguageOpen(false)} title={t('statements.addLanguage')} size="md">
+        <div className="space-y-3">
+          <input aria-label={t('common.search')} placeholder={t('common.searchPlaceholder')} className={INPUT} value={languageSearch} onChange={(event) => setLanguageSearch(event.target.value)} />
+          <label className="flex items-center gap-2 text-xs"><input type="checkbox" checked={starter} onChange={(event) => setStarter(event.target.checked)} />{t('statements.useStarterTemplate')}</label>
+          <div className="max-h-72 divide-y divide-slate-200 overflow-y-auto dark:divide-slate-800">{filteredLanguages.map((language) => <button type="button" key={language.polygonLang} onClick={() => addLanguage(language.polygonLang)} className="flex w-full items-center justify-between gap-3 px-2 py-2 text-left text-sm hover:bg-slate-100 dark:hover:bg-slate-800">
+            <span>{language.nativeName}<span className="ml-2 text-xs text-slate-500">{language.englishName}</span></span><span className="font-mono text-xs text-slate-500">{openLanguages.includes(language.polygonLang) ? t('statements.added') : language.polygonLang}</span>
+          </button>)}</div>
+          <form className="flex gap-2 border-t border-slate-200 pt-3 dark:border-slate-800" onSubmit={(event) => { event.preventDefault(); addLanguage(customLanguage); }}><input aria-label={t('statements.customLangPlaceholder')} placeholder={t('statements.customLangPlaceholder')} className={INPUT} value={customLanguage} onChange={(event) => setCustomLanguage(event.target.value)} /><button type="submit" disabled={!customLanguage.trim()} className={TOOL_BUTTON}><Plus className="h-4 w-4" />{t('statements.addLanguage')}</button></form>
         </div>
       </Modal>
     </div>

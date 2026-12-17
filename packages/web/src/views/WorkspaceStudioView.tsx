@@ -20,6 +20,8 @@ import { useI18n } from '../lib/i18n';
 import { api } from '../lib/api';
 import { cn, QUICK_STATEMENT_LANGUAGES } from '../lib/utils';
 import { Badge } from '../components/Badge';
+import { Modal } from '../components/Modal';
+import { McpHistoryPanel } from '../components/McpHistoryPanel';
 import type { ProblemWorkspace, PushStepResult } from '../types/polygon';
 
 interface PushSectionOption {
@@ -40,24 +42,55 @@ const PUSH_SECTIONS: PushSectionOption[] = [
   { id: 'groups', labelKey: 'tests.testGroups' },
 ];
 
+const CHECKER_PRESETS = [
+  ['exact', 'std::fcmp.cpp', 'Compare lines, including spaces'],
+  ['tokens', 'std::wcmp.cpp', 'Compare tokens, ignoring whitespace'],
+  ['integers', 'std::ncmp.cpp', 'Compare a sequence of 64-bit integers'],
+  ['integer', 'std::icmp.cpp', 'Compare one 32-bit integer'],
+  ['float-4', 'std::rcmp4.cpp', 'Real numbers, absolute or relative error 1e-4'],
+  ['float-6', 'std::rcmp6.cpp', 'Real numbers, absolute or relative error 1e-6'],
+  ['float-9', 'std::rcmp9.cpp', 'Real numbers, absolute or relative error 1e-9'],
+  ['yes-no', 'std::yesno.cpp', 'YES or NO, ignoring case'],
+  ['custom', 'checker.cpp', 'Editable testlib C++ checker'],
+] as const;
+
+const CHECKER_DESCRIPTIONS: Record<string, readonly string[]> = {
+  vi: ['So sánh từng dòng, kể cả dấu cách', 'So sánh token, bỏ qua khoảng trắng', 'Dãy số nguyên 64-bit', 'Một số nguyên 32-bit', 'Số thực, sai số tuyệt đối hoặc tương đối 1e-4', 'Số thực, sai số tuyệt đối hoặc tương đối 1e-6', 'Số thực, sai số tuyệt đối hoặc tương đối 1e-9', 'YES hoặc NO, không phân biệt hoa thường', 'Checker C++ dùng testlib, có thể chỉnh sửa'],
+  ja: ['空白を含めて行を比較', '空白を無視してトークンを比較', '64ビット整数の列を比較', '32ビット整数を1つ比較', '実数の絶対誤差または相対誤差 1e-4', '実数の絶対誤差または相対誤差 1e-6', '実数の絶対誤差または相対誤差 1e-9', '大文字・小文字を区別せず YES / NO を比較', '編集可能な testlib C++ チェッカー'],
+  zh: ['逐行比较，包含空格', '比较词元，忽略空白', '比较一组 64 位整数', '比较一个 32 位整数', '实数绝对或相对误差 1e-4', '实数绝对或相对误差 1e-6', '实数绝对或相对误差 1e-9', '比较 YES 或 NO，不区分大小写', '可编辑的 testlib C++ 检查器'],
+  ru: ['Сравнение строк с учётом пробелов', 'Сравнение токенов без учёта пробелов', 'Последовательность 64-битных целых чисел', 'Одно 32-битное целое число', 'Вещественные числа, абсолютная или относительная погрешность 1e-4', 'Вещественные числа, абсолютная или относительная погрешность 1e-6', 'Вещественные числа, абсолютная или относительная погрешность 1e-9', 'YES или NO без учёта регистра', 'Редактируемый C++ чекер на testlib'],
+};
+
+type NavigateToWorkspace = (tab: 'workspace') => void;
+
+const pendingProblemCreation = new WeakSet<NavigateToWorkspace>();
+
+export function openProblemCreation(navigate: NavigateToWorkspace) {
+  pendingProblemCreation.add(navigate);
+  navigate('workspace');
+}
+
 export function WorkspaceStudioView() {
   const {
     isDesktop,
     workspaceDir,
     setWorkspaceDir,
     activeProblemId,
+    activeProfile,
     selectProblem,
     setActiveTab,
     menuSignal,
+    consumeMenuSignal,
     toast,
   } = useApp();
-  const { t, polygonLanguages } = useI18n();
+  const { t, polygonLanguages, locale } = useI18n();
 
   const [dirInput, setDirInput] = useState(workspaceDir);
   const [exists, setExists] = useState(false);
   const [project, setProject] = useState<ProblemWorkspace | null>(null);
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
+  const [confirmation, setConfirmation] = useState<{ message: string; action: () => void; title?: string } | null>(null);
 
   // Init form state
   const [initName, setInitName] = useState('my-problem');
@@ -65,7 +98,10 @@ export function WorkspaceStudioView() {
   const [initTimeLimit, setInitTimeLimit] = useState(1000);
   const [initMemoryLimit, setInitMemoryLimit] = useState(256);
   const [initInteractive, setInitInteractive] = useState(false);
+  const [initChecker, setInitChecker] = useState('tokens');
+  const [initLibraries, setInitLibraries] = useState(true);
   const [initializing, setInitializing] = useState(false);
+  const [focusInitName, setFocusInitName] = useState(false);
 
   // Pull & Push state
   const [targetProblemId, setTargetProblemId] = useState<string>(
@@ -84,75 +120,208 @@ export function WorkspaceStudioView() {
   const [minorChanges, setMinorChanges] = useState(false);
   const [pushing, setPushing] = useState(false);
   const [pushSteps, setPushSteps] = useState<PushStepResult[]>([]);
+  const [publishUncertainDir, setPublishUncertainDir] = useState<string | null>(null);
 
   // Local resource upload
   const [uploadingRes, setUploadingRes] = useState(false);
 
   const pushPanelRef = useRef<HTMLDivElement>(null);
   const pullPanelRef = useRef<HTMLFormElement>(null);
+  const initNameRef = useRef<HTMLInputElement>(null);
+  const openedForCreation = useRef(pendingProblemCreation.has(setActiveTab) || menuSignal?.action === 'new-problem');
+  const dirInputRef = useRef(dirInput);
+  const workspaceRequestRef = useRef(0);
+  const workspaceControllerRef = useRef<AbortController | null>(null);
+  const projectRevisionRef = useRef(0);
+  const savedRevisionRef = useRef(0);
+  const savingRef = useRef(false);
+  const operationRef = useRef(false);
+  const mountedRef = useRef(true);
+  const profileRef = useRef(activeProfile);
+  const profileGenerationRef = useRef(0);
+  const problemRef = useRef(activeProblemId);
+  const dirEditedRef = useRef(false);
+  const targetEditedRef = useRef(false);
+  const loadedDirRef = useRef<string | null>(null);
+  const workspaceLoadedRef = useRef(false);
+  const busy = saving || initializing || pulling || pushing || uploadingRes;
+  const workspaceReady = Boolean(project && exists && loadedDirRef.current === dirInput.trim());
+  const publishUncertain = publishUncertainDir === dirInput.trim() && !project?.problemId;
+  dirInputRef.current = dirInput;
+  problemRef.current = activeProblemId;
+  if (profileRef.current !== activeProfile) {
+    profileRef.current = activeProfile;
+    profileGenerationRef.current++;
+    workspaceRequestRef.current++;
+    workspaceControllerRef.current?.abort();
+  }
 
   useEffect(() => {
-    if (workspaceDir && !dirInput) {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      workspaceRequestRef.current++;
+      workspaceControllerRef.current?.abort();
+    };
+  }, []);
+
+  const invalidateWorkspaceRequest = useCallback(() => {
+    workspaceRequestRef.current++;
+    workspaceControllerRef.current?.abort();
+    setLoading(false);
+  }, []);
+
+  const editDirectory = (value: string) => {
+    dirEditedRef.current = true;
+    dirInputRef.current = value;
+    invalidateWorkspaceRequest();
+    setDirInput(value);
+    setConfirmation(null);
+  };
+
+  const editProject = (next: ProblemWorkspace) => {
+    projectRevisionRef.current++;
+    invalidateWorkspaceRequest();
+    setProject(next);
+  };
+
+  const requestConfirmation = useCallback((message: string, action: () => void, title?: string) => {
+    setConfirmation({ message, action, title });
+  }, []);
+
+  const requestNewProblem = useCallback(() => {
+    const startNew = () => {
+      invalidateWorkspaceRequest();
+      setProject(null);
+      setExists(false);
+      setSelectedLangs([]);
+      setPushSteps([]);
+      loadedDirRef.current = null;
+      targetEditedRef.current = true;
+      setTargetProblemId('');
+      setInitName('my-problem');
+      setInitLangs(['vietnamese', 'english']);
+      setInitTimeLimit(1000);
+      setInitMemoryLimit(256);
+      setInitInteractive(false);
+      setInitChecker('tokens');
+      setInitLibraries(true);
+      setSelectedSections(PUSH_SECTIONS.map((section) => section.id));
+      setCommitAfterPush(false);
+      setCommitMessage('');
+      setMinorChanges(false);
+      setFocusInitName(true);
+      projectRevisionRef.current++;
+      savedRevisionRef.current = projectRevisionRef.current;
+    };
+    if (projectRevisionRef.current !== savedRevisionRef.current) {
+      requestConfirmation(t('common.discardChangesConfirm'), startNew);
+    } else startNew();
+  }, [invalidateWorkspaceRequest, requestConfirmation, t]);
+
+  useEffect(() => {
+    if (!dirEditedRef.current && workspaceDir) {
+      dirInputRef.current = workspaceDir;
       setDirInput(workspaceDir);
     }
-  }, [workspaceDir, dirInput]);
+  }, [workspaceDir]);
 
   useEffect(() => {
-    if (activeProblemId && !targetProblemId) {
-      setTargetProblemId(String(activeProblemId));
-    }
-  }, [activeProblemId, targetProblemId]);
+    targetEditedRef.current = false;
+    setTargetProblemId(activeProblemId ? String(activeProblemId) : '');
+    setConfirmation(null);
+  }, [activeProblemId, activeProfile]);
 
   const loadWorkspace = useCallback(
     async (customDir?: string) => {
-      const target = (customDir ?? dirInput).trim();
+      if (operationRef.current || savingRef.current) return;
+      const target = (customDir ?? dirInputRef.current).trim();
+      const requestId = ++workspaceRequestRef.current;
+      const profileGeneration = profileGenerationRef.current;
+      const problemId = problemRef.current;
+      workspaceControllerRef.current?.abort();
+      const controller = new AbortController();
+      workspaceControllerRef.current = controller;
+      const isCurrent = () => mountedRef.current && workspaceRequestRef.current === requestId &&
+        profileGenerationRef.current === profileGeneration && !controller.signal.aborted;
       setLoading(true);
       try {
-        const res = await api.getWorkspace(target || undefined);
+        const res = await api.getWorkspace(target || undefined, { signal: controller.signal });
+        if (!isCurrent()) return;
+        dirEditedRef.current = false;
+        dirInputRef.current = res.dir;
         setDirInput(res.dir);
         setWorkspaceDir(res.dir);
         setExists(res.exists);
         setProject(res.project ?? null);
-        if (res.project?.statements) {
-          setSelectedLangs(Object.keys(res.project.statements));
-        }
-        if (res.project?.problemId) {
-          setTargetProblemId(String(res.project.problemId));
+        loadedDirRef.current = res.dir.trim();
+        workspaceLoadedRef.current = true;
+        if (res.project?.problemId) setPublishUncertainDir(null);
+        projectRevisionRef.current++;
+        savedRevisionRef.current = projectRevisionRef.current;
+        setSelectedLangs(Object.keys(res.project?.statements ?? {}));
+        if (problemRef.current === problemId && !targetEditedRef.current) {
+          setTargetProblemId(res.project?.problemId ? String(res.project.problemId) : '');
         }
       } catch (err) {
-        toast.error(err instanceof Error ? err.message : String(err));
+        if (isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
       } finally {
-        setLoading(false);
+        if (isCurrent()) {
+          workspaceLoadedRef.current = true;
+          setLoading(false);
+        }
       }
     },
-    [dirInput, setWorkspaceDir, toast]
+    [setWorkspaceDir, toast]
   );
 
   useEffect(() => {
+    if (pendingProblemCreation.delete(setActiveTab)) requestNewProblem();
+    if (openedForCreation.current || menuSignal?.action === 'open-workspace') return;
     void loadWorkspace();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  useEffect(() => {
+    if (!focusInitName) return;
+    initNameRef.current?.focus();
+    setFocusInitName(false);
+  }, [focusInitName]);
+
   const handleSaveLocal = useCallback(async () => {
-    if (!project) return;
+    if (!project || !workspaceReady || publishUncertain || savingRef.current || operationRef.current || loading) return;
+    savingRef.current = true;
+    const requestId = workspaceRequestRef.current;
+    const revision = projectRevisionRef.current;
+    const profileGeneration = profileGenerationRef.current;
+    const target = dirInput.trim();
+    const isCurrent = () => mountedRef.current && workspaceRequestRef.current === requestId &&
+      profileGenerationRef.current === profileGeneration && dirInputRef.current.trim() === target;
     setSaving(true);
     try {
       const res = await api.saveWorkspace({
         dir: dirInput.trim() || undefined,
         project,
       });
-      setProject(res.project);
+      if (!isCurrent()) return;
+      if (projectRevisionRef.current === revision) setProject(res.project);
+      savedRevisionRef.current = revision;
       toast.success(t('workspace.savedLocal'));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      savingRef.current = false;
+      if (mountedRef.current) setSaving(false);
     }
-  }, [dirInput, project, t, toast]);
+  }, [dirInput, loading, project, t, toast, workspaceReady, publishUncertain]);
 
   useEffect(() => {
-    if (!menuSignal) return;
+    if (menuSignal?.action === 'save-workspace' &&
+        (!workspaceLoadedRef.current || loading || busy)) return;
+    if (busy) return;
+    if (!menuSignal || !consumeMenuSignal(menuSignal.nonce)) return;
     if (menuSignal.action === 'open-workspace' && typeof menuSignal.payload === 'string') {
+      dirInputRef.current = menuSignal.payload;
       setDirInput(menuSignal.payload);
       void loadWorkspace(menuSignal.payload);
     } else if (menuSignal.action === 'save-workspace') {
@@ -162,41 +331,80 @@ export function WorkspaceStudioView() {
     } else if (menuSignal.action === 'pull-polygon') {
       pullPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
     } else if (menuSignal.action === 'new-problem') {
-      setExists(false);
+      requestNewProblem();
     }
-  }, [menuSignal, handleSaveLocal, loadWorkspace]);
+  }, [menuSignal, consumeMenuSignal, handleSaveLocal, loadWorkspace, requestNewProblem, busy, loading]);
 
   const handleBrowseFolder = async () => {
-    const picked = await api.pickFolder(dirInput || undefined);
-    if (picked) {
-      setDirInput(picked);
-      setWorkspaceDir(picked);
-      void loadWorkspace(picked);
+    const requestId = workspaceRequestRef.current;
+    try {
+      const picked = await api.pickFolder(dirInput || undefined);
+      if (picked && mountedRef.current && requestId === workspaceRequestRef.current && !operationRef.current) {
+        editDirectory(picked);
+        setWorkspaceDir(picked);
+        void loadWorkspace(picked);
+      }
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : String(error));
     }
+  };
+
+  const beginOperation = () => {
+    if (operationRef.current || savingRef.current || loading) return null;
+    operationRef.current = true;
+    const requestId = ++workspaceRequestRef.current;
+    const generation = profileGenerationRef.current;
+    workspaceControllerRef.current?.abort();
+    const target = dirInputRef.current.trim();
+    return {
+      dir: target || undefined,
+      isCurrent: () => mountedRef.current && requestId === workspaceRequestRef.current &&
+        generation === profileGenerationRef.current && dirInputRef.current.trim() === target,
+    };
+  };
+
+  const acceptWorkspace = (dir: string, next: ProblemWorkspace) => {
+    dirEditedRef.current = false;
+    dirInputRef.current = dir;
+    loadedDirRef.current = dir.trim();
+    workspaceLoadedRef.current = true;
+    setDirInput(dir);
+    setWorkspaceDir(dir);
+    setExists(true);
+    setProject(next);
+    projectRevisionRef.current++;
+    savedRevisionRef.current = projectRevisionRef.current;
+    setSelectedLangs(Object.keys(next.statements ?? {}));
+    targetEditedRef.current = false;
+    setTargetProblemId(next.problemId ? String(next.problemId) : '');
+    setPushSteps([]);
+    if (next.problemId) setPublishUncertainDir(null);
   };
 
   const handleInitWorkspace = async (e: React.FormEvent) => {
     e.preventDefault();
+    const operation = beginOperation();
+    if (!operation) return;
     setInitializing(true);
     try {
       const res = await api.initWorkspace({
-        dir: dirInput.trim() || undefined,
+        dir: operation.dir,
         name: initName.trim() || 'my-problem',
         languages: initLangs.length > 0 ? initLangs : ['english'],
         timeLimit: initTimeLimit,
         memoryLimit: initMemoryLimit,
         interactive: initInteractive,
+        checker: initChecker,
+        includeLibraries: initLibraries,
       });
-      setDirInput(res.dir);
-      setWorkspaceDir(res.dir);
-      setExists(true);
-      setProject(res.project);
-      setSelectedLangs(Object.keys(res.project?.statements ?? {}));
+      if (!operation.isCurrent()) return;
+      acceptWorkspace(res.dir, res.project);
       toast.success(t('workspace.initSuccess', { dir: res.dir }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (operation.isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setInitializing(false);
+      operationRef.current = false;
+      if (mountedRef.current) setInitializing(false);
     }
   };
 
@@ -207,25 +415,27 @@ export function WorkspaceStudioView() {
       toast.warning(t('problems.openByIdPlaceholder'));
       return;
     }
+    if (!activeProfile) return;
+    const operation = beginOperation();
+    if (!operation) return;
     setPulling(true);
     try {
       const res = await api.pullWorkspace({
         problemId: pid,
-        dir: dirInput.trim() || undefined,
+        profile: activeProfile,
+        dir: operation.dir,
         includeTests,
         includeResources,
       });
-      setDirInput(res.dir);
-      setWorkspaceDir(res.dir);
-      setExists(true);
-      setProject(res.project);
-      setSelectedLangs(Object.keys(res.project?.statements ?? {}));
+      if (!operation.isCurrent()) return;
+      acceptWorkspace(res.dir, res.project);
       selectProblem(pid);
       toast.success(t('workspace.pullComplete', { problemId: pid, dir: res.dir }));
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (operation.isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setPulling(false);
+      operationRef.current = false;
+      if (mountedRef.current) setPulling(false);
     }
   };
 
@@ -236,21 +446,29 @@ export function WorkspaceStudioView() {
       toast.warning(t('problems.openByIdPlaceholder'));
       return;
     }
+    if (!activeProfile || !workspaceReady) return;
+    const operation = beginOperation();
+    if (!operation) return;
+    const revision = projectRevisionRef.current;
     setPushing(true);
     setPushSteps([]);
     try {
-      if (project) {
-        await api.saveWorkspace({ dir: dirInput.trim() || undefined, project });
+      if (project && !publishUncertain) {
+        await api.saveWorkspace({ dir: operation.dir, project });
       }
+      if (!operation.isCurrent()) return;
+      if (!publishUncertain) savedRevisionRef.current = revision;
       const res = await api.pushWorkspace({
         problemId: pid,
-        dir: dirInput.trim() || undefined,
+        profile: activeProfile,
+        dir: operation.dir,
         sections: selectedSections,
         languages: selectedLangs.length > 0 ? selectedLangs : undefined,
         commit: commitAfterPush,
         commitMessage: commitMessage.trim() || undefined,
         minorChanges,
       });
+      if (!operation.isCurrent()) return;
       const steps = Array.isArray(res.steps) ? res.steps : [];
       setPushSteps(steps);
       const succeeded = steps.filter(
@@ -263,28 +481,121 @@ export function WorkspaceStudioView() {
       }
       selectProblem(pid);
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (operation.isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setPushing(false);
+      operationRef.current = false;
+      if (mountedRef.current) setPushing(false);
+    }
+  };
+
+  const handlePublish = async (confirmed = false) => {
+    if (!project || !workspaceReady || !activeProfile || publishUncertain || selectedSections.length === 0) return;
+    if (!project.problemId && !confirmed) {
+      const requestId = workspaceRequestRef.current;
+      const generation = profileGenerationRef.current;
+      const revision = projectRevisionRef.current;
+      requestConfirmation(t.raw('workspace.createRemoteConfirm', { name: project.name ?? '', profile: activeProfile }), () => {
+        if (requestId === workspaceRequestRef.current && generation === profileGenerationRef.current &&
+            revision === projectRevisionRef.current) void handlePublish(true);
+      }, t.raw('workspace.createRemote'));
+      return;
+    }
+    const operation = beginOperation();
+    if (!operation) return;
+    const revision = projectRevisionRef.current;
+    let publishedId: number | undefined;
+    let attempted = false;
+    setPushing(true);
+    setPushSteps([]);
+    try {
+      const latest = await api.getWorkspace(operation.dir);
+      if (!operation.isCurrent()) return;
+      const linkedId = latest.project?.problemId ?? project.problemId;
+      const next = linkedId ? { ...project, problemId: linkedId } : project;
+      await api.saveWorkspace({ dir: operation.dir, project: next });
+      if (!operation.isCurrent()) return;
+      savedRevisionRef.current = revision;
+      if (!linkedId) setPublishUncertainDir(dirInputRef.current.trim());
+      attempted = true;
+      const res = await api.publishWorkspace({
+        dir: operation.dir,
+        profile: activeProfile,
+        problemId: linkedId,
+        create: !linkedId,
+        sections: selectedSections,
+        languages: selectedLangs.length > 0 ? selectedLangs : undefined,
+        commit: commitAfterPush,
+        commitMessage: commitMessage.trim() || undefined,
+        minorChanges,
+      });
+      if (!operation.isCurrent()) return;
+      publishedId = res.problemId ?? linkedId;
+      const steps = Array.isArray(res.steps) ? res.steps : [];
+      setPushSteps(steps);
+      if (res.canceled) {
+        setPublishUncertainDir(null);
+        return;
+      }
+      if (res.ok) {
+        toast.success(t.raw('workspace.publishSuccess', { problemId: publishedId ?? '' }));
+      } else {
+        const succeeded = steps.filter((step) => step.ok || step.status === 'ok' || step.status === 'skipped').length;
+        toast.warning(t('workspace.pushComplete', { succeeded, total: steps.length }));
+      }
+    } catch (error) {
+      if (operation.isCurrent()) {
+        const message = error instanceof Error ? error.message : String(error);
+        setPushSteps((steps) => [...steps, { section: 'publish', ok: false, error: message }]);
+        toast.error(message);
+      }
+    } finally {
+      if (attempted) {
+        try {
+          const latest = await api.getWorkspace(operation.dir);
+          publishedId = publishedId ?? latest.project?.problemId;
+        } catch {}
+      }
+      if (operation.isCurrent() && publishedId) {
+        const problemId = publishedId;
+        setProject((current) => current ? { ...current, problemId } : current);
+        targetEditedRef.current = false;
+        setTargetProblemId(String(problemId));
+        setPublishUncertainDir(null);
+        selectProblem(problemId);
+      }
+      operationRef.current = false;
+      if (mountedRef.current) setPushing(false);
     }
   };
 
   const handleUploadLocalResource = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
+    if (!workspaceReady || publishUncertain) return;
+    const input = e.target;
+    const operation = beginOperation();
+    if (!operation) return;
     setUploadingRes(true);
     try {
+      if (project && projectRevisionRef.current !== savedRevisionRef.current) {
+        await api.saveWorkspace({ dir: operation.dir, project });
+        if (!operation.isCurrent()) return;
+        savedRevisionRef.current = projectRevisionRef.current;
+      }
       const res = await api.uploadWorkspaceResource({
         file,
-        dir: dirInput.trim() || undefined,
+        dir: operation.dir,
       });
+      if (!operation.isCurrent()) return;
       toast.success(`${res.name} uploaded to workspace resources`);
+      operationRef.current = false;
       await loadWorkspace();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (operation.isCurrent()) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setUploadingRes(false);
-      e.target.value = '';
+      operationRef.current = false;
+      if (mountedRef.current) setUploadingRes(false);
+      input.value = '';
     }
   };
 
@@ -310,111 +621,66 @@ export function WorkspaceStudioView() {
   const localTags = project?.meta?.tags ?? project?.tags ?? [];
 
   return (
-    <div className="space-y-6">
+    <fieldset disabled={busy} className="page-shell">
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="page-header">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight flex items-center gap-2.5 text-slate-900 dark:text-white">
+          <h1 className="page-title flex items-center gap-2">
             <FolderGit2 className="w-6 h-6 text-indigo-500" />
             {t('workspace.title')}
           </h1>
-          <p className="text-sm text-slate-600 dark:text-slate-300 mt-1">
+          <p className="page-subtitle">
             {t('statements.utf8Notice')}
           </p>
         </div>
 
-        {project && (
-          <div className="flex items-center gap-2.5">
+        <div className="toolbar">
+          {project && <>
             <button
               type="button"
               onClick={() => setActiveTab('statements')}
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl border border-indigo-300 dark:border-indigo-500/40 bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-500/25"
+              className="btn btn-secondary"
             >
               <Globe className="w-4 h-4" />
               <span>{t('nav.statements')}</span>
             </button>
             <button
               type="button"
-              disabled={saving}
+              disabled={saving || loading || !workspaceReady || publishUncertain}
               onClick={() => void handleSaveLocal()}
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 shadow-sm"
+              className="btn btn-secondary"
             >
               <Save className="w-4 h-4" />
               <span>{saving ? t('common.saving') : t('workspace.saveLocal')}</span>
             </button>
-          </div>
-        )}
-      </div>
-
-      {/* Visual Workflow Stepper */}
-      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-        <div className="rounded-xl border border-indigo-200 dark:border-indigo-500/35 bg-white dark:bg-slate-900 px-4 py-3 flex items-center gap-3">
-          <span className="w-7 h-7 rounded-full bg-indigo-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
-            1
-          </span>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {t('workspace.directory')}
-            </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 truncate font-mono">
-              {dirInput || 'Select local folder'}
-            </div>
-          </div>
-        </div>
-        <div
-          className={cn(
-            'rounded-xl border px-4 py-3 flex items-center gap-3 bg-white dark:bg-slate-900',
-            exists
-              ? 'border-emerald-300 dark:border-emerald-500/40'
-              : 'border-slate-200 dark:border-slate-700/80'
-          )}
-        >
-          <span
-            className={cn(
-              'w-7 h-7 rounded-full text-xs font-bold flex items-center justify-center shrink-0',
-              exists
-                ? 'bg-emerald-600 text-white'
-                : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
-            )}
+          </>}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => {
+              if (!project && !loading) initNameRef.current?.focus();
+              else requestNewProblem();
+            }}
+            className="btn btn-primary"
           >
-            2
-          </span>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {exists ? project?.name || 'Project Loaded' : t('workspace.initWorkspace')}
-            </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {exists ? `${workspaceLangs.length} lang(s) ready` : t('workspace.notInitialized')}
-            </div>
-          </div>
-        </div>
-        <div className="rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 px-4 py-3 flex items-center gap-3">
-          <span className="w-7 h-7 rounded-full bg-sky-600 text-white text-xs font-bold flex items-center justify-center shrink-0">
-            3
-          </span>
-          <div className="min-w-0">
-            <div className="text-sm font-semibold text-slate-900 dark:text-white truncate">
-              {t('workspace.pullFromPolygon')} / {t('workspace.pushToPolygon')}
-            </div>
-            <div className="text-xs text-slate-500 dark:text-slate-400 truncate">
-              {targetProblemId ? `Target: #${targetProblemId}` : 'Polygon Sync'}
-            </div>
-          </div>
+            <FilePlus2 className="w-4 h-4" aria-hidden="true" />
+            <span>{t('desktop.newLocalProblem')}</span>
+          </button>
         </div>
       </div>
 
       {/* Workspace Directory Bar */}
-      <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-5 shadow-sm dark:shadow-none flex flex-wrap items-end gap-3">
-        <div className="flex-1 min-w-[260px]">
+      <div className="panel p-4 flex flex-wrap items-end gap-3">
+        <div className="min-w-0 flex-1 basis-64">
           <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
             {t('workspace.directory')}
           </label>
           <input
             type="text"
             value={dirInput}
-            onChange={(e) => setDirInput(e.target.value)}
+            onChange={(e) => editDirectory(e.target.value)}
             placeholder={t('workspace.directoryPlaceholder')}
-            className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+            className="input font-mono"
           />
         </div>
         {isDesktop && (
@@ -422,7 +688,7 @@ export function WorkspaceStudioView() {
             <button
               type="button"
               onClick={() => void handleBrowseFolder()}
-              className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+              className="btn btn-secondary"
             >
               <FolderSearch className="w-4 h-4 text-indigo-500" />
               <span>{t('desktop.browseFolder')}</span>
@@ -431,7 +697,7 @@ export function WorkspaceStudioView() {
               <button
                 type="button"
                 onClick={() => void api.openPath(dirInput)}
-                className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800"
+                className="btn btn-secondary"
                 title={t('desktop.openInExplorer')}
               >
                 <ExternalLink className="w-4 h-4" />
@@ -444,12 +710,14 @@ export function WorkspaceStudioView() {
           type="button"
           disabled={loading}
           onClick={() => void loadWorkspace()}
-          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 shadow-sm"
+          className="btn btn-primary"
         >
           <RefreshCw className={cn('w-4 h-4', loading && 'animate-spin')} />
           <span>{t('workspace.loadWorkspace')}</span>
         </button>
       </div>
+
+      {workspaceReady && <McpHistoryPanel workspaceDir={dirInput} />}
 
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
         {/* Left Column: Init / Project Editor + Pull Card */}
@@ -457,7 +725,7 @@ export function WorkspaceStudioView() {
           {!exists || !project ? (
             <form
               onSubmit={handleInitWorkspace}
-              className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-5"
+              className="panel p-4 space-y-5"
             >
               <div className="flex items-center gap-3">
                 <div className="w-11 h-11 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
@@ -475,14 +743,16 @@ export function WorkspaceStudioView() {
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div className="sm:col-span-2">
-                  <label className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
+                  <label htmlFor="workspace-init-name" className="block text-sm font-medium text-slate-800 dark:text-slate-200 mb-1.5">
                     {t('problems.name')}
                   </label>
                   <input
+                    id="workspace-init-name"
+                    ref={initNameRef}
                     type="text"
                     value={initName}
                     onChange={(e) => setInitName(e.target.value)}
-                    className="w-full h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                    className="input"
                   />
                 </div>
                 <div>
@@ -495,7 +765,7 @@ export function WorkspaceStudioView() {
                     step={100}
                     value={initTimeLimit}
                     onChange={(e) => setInitTimeLimit(Number(e.target.value))}
-                    className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
                 <div>
@@ -505,10 +775,10 @@ export function WorkspaceStudioView() {
                   <input
                     type="number"
                     min={4}
-                    step={64}
+                    step={1}
                     value={initMemoryLimit}
                     onChange={(e) => setInitMemoryLimit(Number(e.target.value))}
-                    className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
               </div>
@@ -540,6 +810,29 @@ export function WorkspaceStudioView() {
                 </div>
               </div>
 
+              <div className="space-y-2">
+                <label htmlFor="workspace-checker" className="block text-sm font-medium">
+                  {t.raw('workspace.checkerPreset')}
+                </label>
+                <select id="workspace-checker" className="select" value={initChecker}
+                  aria-describedby="workspace-checker-hint" onChange={(event) => setInitChecker(event.target.value)}>
+                  {CHECKER_PRESETS.map(([id, checker, description], index) => (
+                    <option key={id} value={id}>{id} - {CHECKER_DESCRIPTIONS[locale]?.[index] ?? description} ({checker})</option>
+                  ))}
+                </select>
+                <p id="workspace-checker-hint" className="text-xs text-muted">
+                  {CHECKER_PRESETS.find(([id]) => id === initChecker)?.[1]}
+                </p>
+                <label className="flex items-center gap-2 text-sm">
+                  <input type="checkbox" checked={initLibraries} aria-describedby="workspace-libraries-hint"
+                    onChange={(event) => setInitLibraries(event.target.checked)} />
+                  {t.raw('workspace.includeLibraries')}
+                </label>
+                <p id="workspace-libraries-hint" className="text-xs text-muted">
+                  {t.raw('workspace.librariesHint')} <span className="font-mono">testlib.h + validator.cpp / gen.cpp / main.cpp (offline)</span>
+                </p>
+              </div>
+
               <label className="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200 cursor-pointer">
                 <input
                   type="checkbox"
@@ -553,7 +846,7 @@ export function WorkspaceStudioView() {
               <button
                 type="submit"
                 disabled={initializing}
-                className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white disabled:opacity-50 shadow-sm"
+                className="btn btn-primary"
               >
                 {initializing ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -565,7 +858,7 @@ export function WorkspaceStudioView() {
             </form>
           ) : (
             /* Loaded Project Overview Card */
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-5">
+            <div className="panel p-4 space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h2 className="text-lg font-bold flex items-center gap-2.5 text-slate-900 dark:text-white">
@@ -577,16 +870,16 @@ export function WorkspaceStudioView() {
                     {dirInput}
                   </p>
                 </div>
-                <label className="inline-flex items-center gap-2 px-3.5 py-2 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer">
+                <label className="btn btn-secondary cursor-pointer">
                   <Upload className="w-4 h-4 text-indigo-500" />
                   <span>{uploadingRes ? t('common.loading') : t('statements.uploadResource')}</span>
-                  <input type="file" className="hidden" onChange={handleUploadLocalResource} />
+                  <input type="file" className="hidden" disabled={!workspaceReady || publishUncertain} onChange={handleUploadLocalResource} />
                 </label>
               </div>
 
               {/* Project Metric Cards */}
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="panel p-3">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {t('nav.statements')}
                   </div>
@@ -597,7 +890,7 @@ export function WorkspaceStudioView() {
                     {workspaceLangs.join(', ') || '—'}
                   </div>
                 </div>
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="panel p-3">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {t('nav.solutions')}
                   </div>
@@ -608,7 +901,7 @@ export function WorkspaceStudioView() {
                     {project.solutions?.map((s) => s.name).join(', ') || '—'}
                   </div>
                 </div>
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="panel p-3">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {t('nav.tests')}
                   </div>
@@ -619,7 +912,7 @@ export function WorkspaceStudioView() {
                     {project.testGroups?.length ? `${project.testGroups.length} groups` : 'tests'}
                   </div>
                 </div>
-                <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800">
+                <div className="panel p-3">
                   <div className="text-xs font-medium text-slate-500 dark:text-slate-400">
                     {t('files.checker')}
                   </div>
@@ -642,12 +935,12 @@ export function WorkspaceStudioView() {
                     type="text"
                     value={project.info?.inputFile ?? 'stdin'}
                     onChange={(e) =>
-                      setProject({
+                      editProject({
                         ...project,
                         info: { ...project.info, inputFile: e.target.value },
                       })
                     }
-                    className="w-full h-10 px-3 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
                 <div>
@@ -658,12 +951,12 @@ export function WorkspaceStudioView() {
                     type="text"
                     value={project.info?.outputFile ?? 'stdout'}
                     onChange={(e) =>
-                      setProject({
+                      editProject({
                         ...project,
                         info: { ...project.info, outputFile: e.target.value },
                       })
                     }
-                    className="w-full h-10 px-3 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
                 <div>
@@ -674,12 +967,12 @@ export function WorkspaceStudioView() {
                     type="number"
                     value={project.info?.timeLimit ?? 1000}
                     onChange={(e) =>
-                      setProject({
+                      editProject({
                         ...project,
                         info: { ...project.info, timeLimit: Number(e.target.value) },
                       })
                     }
-                    className="w-full h-10 px-3 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
                 <div>
@@ -690,12 +983,12 @@ export function WorkspaceStudioView() {
                     type="number"
                     value={project.info?.memoryLimit ?? 256}
                     onChange={(e) =>
-                      setProject({
+                      editProject({
                         ...project,
                         info: { ...project.info, memoryLimit: Number(e.target.value) },
                       })
                     }
-                    className="w-full h-10 px-3 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input font-mono"
                   />
                 </div>
               </div>
@@ -720,9 +1013,9 @@ export function WorkspaceStudioView() {
                 <textarea
                   rows={4}
                   value={project.script ?? ''}
-                  onChange={(e) => setProject({ ...project, script: e.target.value })}
+                  onChange={(e) => editProject({ ...project, script: e.target.value })}
                   placeholder={t('tests.scriptPlaceholder')}
-                  className="w-full p-3.5 text-sm font-mono leading-relaxed rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                  className="textarea p-3 font-mono leading-relaxed"
                 />
               </div>
             </div>
@@ -732,7 +1025,7 @@ export function WorkspaceStudioView() {
           <form
             ref={pullPanelRef}
             onSubmit={handlePull}
-            className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 p-6 shadow-sm dark:shadow-none space-y-4"
+            className="panel p-4 space-y-4"
           >
             <h2 className="text-base font-semibold flex items-center gap-2 text-slate-900 dark:text-white">
               <Download className="w-5 h-5 text-sky-500" />
@@ -748,9 +1041,9 @@ export function WorkspaceStudioView() {
                   type="number"
                   min={1}
                   value={targetProblemId}
-                  onChange={(e) => setTargetProblemId(e.target.value)}
+                  onChange={(e) => { targetEditedRef.current = true; setTargetProblemId(e.target.value); }}
                   placeholder="123456"
-                  className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                  className="input font-mono"
                 />
               </div>
               <label className="flex items-center gap-2 text-sm text-slate-700 dark:text-slate-200 pb-2 cursor-pointer">
@@ -773,8 +1066,8 @@ export function WorkspaceStudioView() {
               </label>
               <button
                 type="submit"
-                disabled={pulling}
-                className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 shadow-sm"
+                disabled={pulling || loading || !activeProfile}
+                className="btn btn-primary"
               >
                 {pulling ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -791,7 +1084,7 @@ export function WorkspaceStudioView() {
         <div ref={pushPanelRef} className="xl:col-span-5 space-y-5">
           <form
             onSubmit={handlePush}
-            className="rounded-2xl border border-indigo-300 dark:border-indigo-500/40 bg-white dark:bg-slate-900 p-6 space-y-5 shadow-sm dark:shadow-none"
+            className="panel p-4 space-y-5"
           >
             <div className="flex items-center justify-between">
               <h2 className="text-base font-bold flex items-center gap-2 text-indigo-700 dark:text-indigo-300">
@@ -809,9 +1102,9 @@ export function WorkspaceStudioView() {
                 type="number"
                 min={1}
                 value={targetProblemId}
-                onChange={(e) => setTargetProblemId(e.target.value)}
+                onChange={(e) => { targetEditedRef.current = true; setTargetProblemId(e.target.value); }}
                 placeholder={t('problems.openByIdPlaceholder')}
-                className="w-full h-10 px-3.5 text-sm font-mono rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-indigo-500/40"
+                className="input font-mono"
               />
             </div>
 
@@ -912,7 +1205,7 @@ export function WorkspaceStudioView() {
                     value={commitMessage}
                     onChange={(e) => setCommitMessage(e.target.value)}
                     placeholder={t('vcs.commitMessagePlaceholder')}
-                    className="w-full h-10 px-3.5 text-sm rounded-xl border border-slate-300 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+                    className="input"
                   />
                   <label className="flex items-center gap-2 text-sm text-slate-600 dark:text-slate-300 cursor-pointer">
                     <input
@@ -929,8 +1222,8 @@ export function WorkspaceStudioView() {
 
             <button
               type="submit"
-              disabled={pushing || !exists || selectedSections.length === 0}
-              className="w-full inline-flex items-center justify-center gap-2 h-11 px-5 text-sm font-bold rounded-xl bg-gradient-to-r from-indigo-600 to-emerald-600 hover:from-indigo-500 hover:to-emerald-500 text-white shadow-sm disabled:opacity-50 transition-all"
+              disabled={pushing || loading || !workspaceReady || !activeProfile || selectedSections.length === 0}
+              className="btn btn-primary w-full"
             >
               {pushing ? (
                 <Loader2 className="w-5 h-5 animate-spin" />
@@ -941,9 +1234,25 @@ export function WorkspaceStudioView() {
             </button>
           </form>
 
+          {project && (
+            <section className="panel" aria-labelledby="workspace-publish-title">
+              <div className="panel-body space-y-3">
+                <h2 id="workspace-publish-title" className="panel-title">
+                  {t.raw(project.problemId ? 'workspace.publish' : 'workspace.createRemote')}
+                </h2>
+                {!project.problemId && <p className="text-sm text-muted">{t.raw('workspace.createRemoteHint')}</p>}
+                <button type="button" className="btn btn-primary" onClick={() => void handlePublish()}
+                  disabled={loading || !workspaceReady || !activeProfile || publishUncertain || selectedSections.length === 0}>
+                  <Upload className="h-4 w-4" />
+                  {t.raw(project.problemId ? 'workspace.publish' : 'workspace.createRemote')}
+                </button>
+              </div>
+            </section>
+          )}
+
           {/* Step-by-step Push Results */}
           {pushSteps.length > 0 && (
-            <div className="rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none overflow-hidden">
+            <div className="panel overflow-hidden">
               <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 text-sm font-semibold flex items-center justify-between">
                 <span>Push Results</span>
                 <Badge tone="neutral">{pushSteps.length}</Badge>
@@ -996,6 +1305,19 @@ export function WorkspaceStudioView() {
           )}
         </div>
       </div>
-    </div>
+      <Modal open={confirmation !== null} onClose={() => setConfirmation(null)}
+        title={confirmation?.title ?? t('common.confirm')} size="sm"
+        footer={<>
+          <button type="button" className="btn btn-secondary" onClick={() => setConfirmation(null)}>{t('common.cancel')}</button>
+          <button type="button" className="btn btn-primary" onClick={() => {
+            const action = confirmation?.action;
+            setConfirmation(null);
+            action?.();
+          }}>{t('common.confirm')}</button>
+        </>}>
+        <p>{confirmation?.message}</p>
+        {confirmation?.title && <p className="mt-3 break-words font-mono text-xs">{project?.name} / {activeProfile}</p>}
+      </Modal>
+    </fieldset>
   );
 }

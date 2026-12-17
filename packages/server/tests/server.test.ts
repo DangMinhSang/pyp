@@ -136,6 +136,9 @@ async function createMockPolygonServer() {
       };
 
       switch (method) {
+        case 'problem.create':
+          sendJson({ id: 1042, name: String(params.name), owner: 'tester', accessType: 'OWNER' });
+          return;
         case 'problems.list':
           sendJson([
             {
@@ -314,6 +317,11 @@ describe('@pyp/server REST API integration', () => {
   let profileStore: ProfileStore;
   let mockPolygon: Awaited<ReturnType<typeof createMockPolygonServer>>;
   let started: StartedServer;
+  const fetch = (url: string, init: RequestInit = {}) => {
+    const headers = new Headers(init.headers);
+    headers.set('X-PYP-Token', started.authToken);
+    return globalThis.fetch(url, { ...init, headers });
+  };
 
   beforeAll(async () => {
     tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'pyp-server-test-'));
@@ -346,7 +354,7 @@ describe('@pyp/server REST API integration', () => {
     expect(res.status).toBe(200);
     const data = (await res.json()) as Record<string, unknown>;
     expect(data.ok).toBe(true);
-    expect(data.version).toBe('1.1.0');
+    expect(data.version).toBe('1.2.0');
     expect(data.activeProfile).toBeNull();
     expect(data.workspaceDir).toBe(workspaceDir);
   });
@@ -521,6 +529,23 @@ describe('@pyp/server REST API integration', () => {
     const upData = (await upRes.json()) as { status: string };
     expect(upData.status).toBe('OK');
     expect(mockPolygon.savedResources.get('diagram.png')).toEqual(pngBytes);
+
+    const unicodeName = '\u0111\u1ed3-th\u1ecb-\u4e2d\u6587.png';
+    const unicodeForm = new FormData();
+    unicodeForm.append('problemId', '42');
+    unicodeForm.append('file', new Blob([pngBytes], { type: 'image/png' }), unicodeName);
+    const unicodeUpload = await fetch(`${started.url}/api/polygon/upload/problem.saveStatementResource`, {
+      method: 'POST', body: unicodeForm,
+    });
+    expect(unicodeUpload.status).toBe(200);
+    expect(mockPolygon.savedResources.get(unicodeName)).toEqual(pngBytes);
+    const unicodeDownload = await globalThis.fetch(
+      `${started.url}/api/polygon/download/problem.viewStatementResource?problemId=42&name=${encodeURIComponent(unicodeName)}&filename=${encodeURIComponent(unicodeName)}&token=${started.authToken}`
+    );
+    expect(unicodeDownload.status).toBe(200);
+    expect(unicodeDownload.headers.get('content-disposition')).toContain(`filename*=UTF-8''${encodeURIComponent(unicodeName)}`);
+    expect(Buffer.from(await unicodeDownload.arrayBuffer())).toEqual(pngBytes);
+    expect(mockPolygon.calls.at(-1)?.params.token).toBeUndefined();
   });
 
   it('initializes, edits, uploads resources, pushes, and pulls local workspaces with UTF-8', async () => {
@@ -595,7 +620,7 @@ describe('@pyp/server REST API integration', () => {
     expect(mockPolygon.savedStatements.chinese?.name).toBe('两数之和');
 
     // Pull into another directory
-    const pullDir = path.join(tmpRoot, 'pulled');
+    const pullDir = path.join(workspaceDir, 'pulled');
     const pullRes = await fetch(`${started.url}/api/workspace/pull`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -609,6 +634,86 @@ describe('@pyp/server REST API integration', () => {
     expect(pullData.ok).toBe(true);
     expect(pullData.project.statements.vietnamese.name).toBe('Tổng Hai Số Nguyên');
     expect(pullData.project.statements.chinese.name).toBe('两数之和');
+  });
+
+  it('forwards checker and offline-library options into real workspace fixtures', async () => {
+    const dir = path.join(workspaceDir, 'starter-default');
+    const response = await fetch(`${started.url}/api/workspace/init`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, name: 'Offline starter', checker: 'integers' }),
+    });
+    expect(response.status).toBe(200);
+    expect((await response.json()).project.checker).toBe('std::ncmp.cpp');
+    expect(fs.readFileSync(path.join(dir, 'testlib.h'), 'utf8')).toContain('registerGen');
+    expect(fs.statSync(path.join(dir, 'testlib.h')).size).toBeGreaterThan(100_000);
+    expect(fs.existsSync(path.join(dir, 'files/source/gen.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'files/source/validator.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'solutions/main.cpp'))).toBe(true);
+    const leanDir = path.join(workspaceDir, 'starter-lean');
+    const lean = await fetch(`${started.url}/api/workspace/init`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir: leanDir, checker: 'custom', includeLibraries: false }),
+    });
+    expect(lean.status).toBe(200);
+    expect((await lean.json()).project.checker).toBe('checker.cpp');
+    expect(fs.existsSync(path.join(leanDir, 'testlib.h'))).toBe(false);
+    expect(fs.existsSync(path.join(leanDir, 'files/source/checker.cpp'))).toBe(true);
+    for (const options of [{ checker: 2 }, { checker: '' }, { checker: 'missing-preset' }, { includeLibraries: 'false' }]) {
+      const invalid = await fetch(`${started.url}/api/workspace/init`, {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ dir: path.join(workspaceDir, 'invalid-starter'), ...options }),
+      });
+      expect(invalid.status).toBe(400);
+    }
+    expect(fs.existsSync(path.join(workspaceDir, 'invalid-starter', 'problem.json'))).toBe(false);
+  });
+
+  it('publishes only with explicit creation, remembers IDs, and uses the selected stored profile', async () => {
+    const dir = path.join(workspaceDir, 'publish-fixture');
+    await fetch(`${started.url}/api/workspace/init`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, name: 'Publish fixture', includeLibraries: false }),
+    });
+    const publish = (body: Record<string, unknown>) => fetch(`${started.url}/api/workspace/publish`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ dir, sections: ['info'], ...body }),
+    });
+    const before = mockPolygon.calls.length;
+    const refused = await publish({});
+    expect(refused.status).toBe(400);
+    expect(mockPolygon.calls).toHaveLength(before);
+    for (const invalid of [
+      { create: 'false' }, { problemId: '42' }, { problemId: true }, { problemId: 0 },
+      { problemId: Number.MAX_SAFE_INTEGER + 1 }, { create: true, problemId: 42 },
+      { profile: [] }, { sections: 'info' }, { languages: [1] }, { commit: 'false' }, { pin: {} },
+    ]) {
+      expect((await publish(invalid)).status).toBe(400);
+    }
+    expect(mockPolygon.calls).toHaveLength(before);
+    const outside = await publish({ dir: path.join(tmpRoot, 'outside'), create: true });
+    expect(outside.status).toBe(403);
+    const unknownProfile = await publish({ profile: 'missing-profile', create: true });
+    expect(unknownProfile.status).toBe(400);
+    expect(mockPolygon.calls).toHaveLength(before);
+
+    profileStore.saveProfile({ name: 'publisher', apiKey: TEST_API_KEY, apiSecret: TEST_API_SECRET,
+      apiUrl: mockPolygon.baseUrl, pin: 'selected-profile-pin', setActive: false });
+    const created = await publish({ profile: 'publisher', create: true, commit: true,
+      commitMessage: 'Publish fixture commit', minorChanges: true,
+      apiUrl: 'http://127.0.0.1:1', workspaceDir: tmpRoot });
+    expect(created.status).toBe(200);
+    expect(await created.json()).toMatchObject({ ok: true, created: true, problemId: 1042 });
+    const manifest = () => JSON.parse(fs.readFileSync(path.join(dir, 'problem.json'), 'utf8'));
+    expect(manifest().problemId).toBe(1042);
+    const calls = mockPolygon.calls.slice(before);
+    expect(calls.every((call) => call.sigValid)).toBe(true);
+    expect(calls.find((call) => call.method === 'problem.updateInfo')?.params.pin).toBe('selected-profile-pin');
+    expect(calls.find((call) => call.method === 'problem.commitChanges')?.params.message).toBe('Publish fixture commit');
+    expect((await publish({ profile: 'publisher', create: true })).status).toBe(200);
+    expect(mockPolygon.calls.slice(before).filter((call) => call.method === 'problem.create')).toHaveLength(1);
+    const existing = await publish({ problemId: 42 });
+    expect(await existing.json()).toMatchObject({ ok: true, created: false, problemId: 42 });
+    expect(manifest().problemId).toBe(42);
   });
 
   it('serves static SPA assets and returns 404 JSON for unknown API routes', async () => {

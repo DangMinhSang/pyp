@@ -21,6 +21,8 @@
 
 ---
 
+**Quy trình soạn bài mới có trong mã nguồn hiện tại**, chưa có trong gói npm hoặc bản `.exe` đã phát hành. Xem [hướng dẫn tiếng Việt](AUTHORING.vi.md) hoặc [hướng dẫn tiếng Anh](AUTHORING.md).
+
 **PYP (Push Your Problem)** là bộ công cụ hoàn chỉnh gồm **ứng dụng Desktop độc lập (`.exe`)**, **công cụ dòng lệnh (`pyp`)** và **TypeScript SDK** dành cho **Codeforces Polygon API** — được thiết kế riêng cho các tác giả ra đề lập trình thi đấu soạn bài cục bộ (hỗ trợ Tiếng Việt, Tiếng Anh, Tiếng Trung, Tiếng Nhật, Tiếng Nga và hơn 24 ngôn ngữ đề bài Polygon) rồi đồng bộ mượt mà lên Polygon.
 
 <a id="features"></a>
@@ -33,7 +35,7 @@
 | **Ký yêu cầu SHA-512 chuẩn xác (`apiSig`)** | Triển khai chính xác `<6-char rand><sha512(rand/method?sorted_params#secret)>` với toàn vẹn UTF-8 (Tiếng Việt, 中文, 日本語, Русский…), tham số lặp (`testIndex`), bảo toàn chuỗi rỗng và tải lên nhị phân `multipart/form-data`. |
 | **Đa ngôn ngữ ngay từ cốt lõi** | Giao diện App & CLI hỗ trợ **5 ngôn ngữ** (`vi`, `en`, `zh`, `ja`, `ru`) với **451 khóa dịch** đồng bộ 100%, cùng trình soạn & xem trước KaTeX/Polygon-TeX cho **24+ ngôn ngữ đề bài Polygon** (hỗ trợ cả RTL cho tiếng Ả Rập, Ba Tư, Do Thái). |
 | **Ứng dụng Desktop Electron (`.exe`)** | Ứng dụng Windows độc lập không cần trình duyệt: giao diện **Midnight Slate Dark & Light** đồng bộ thanh tiêu đề hệ thống, menu gốc của HĐH, hộp thoại chọn thư mục / lưu tệp native, và IPC trực tiếp tới `@pyp/core`. |
-| **Hiệu năng mượt mà & Bộ nhớ đệm Prefetch** | Tải trước toàn bộ gói bài qua **single-IPC sliding-window (`concurrency = 8`)** (`Tải trước tất cả` hoặc từng bài) kèm vòng xoay tiến độ trực quan, kết xuất KaTeX trì hoãn (`useDeferredValue`) và **bộ nhớ đệm LRU** theo ngôn ngữ giúp gõ mượt và chuyển tab gần như tức thì (`0ms`). |
+| **Tải trước và bộ nhớ đệm** | Tải trước dữ liệu cho một hoặc nhiều bài, kết xuất KaTeX trì hoãn và lưu bộ nhớ đệm theo ngôn ngữ để giảm tải khi nhập liệu và chuyển tab. |
 | **Xem trước đầy đủ Input & Output ví dụ** | Trình xem trước đề bài kiểu Codeforces tự động tải & lưu đệm cả dữ liệu vào lẫn đáp án chuẩn (`problem.testInput` / `problem.testAnswer`), đồng thời thư mục cục bộ lưu sẵn đáp án trong `tests/01.ans`. |
 | **Tự động cập nhật trong ứng dụng** | Kiểm tra trực tiếp **GitHub Releases** ngay trong ứng dụng Desktop, tải xuống kèm thanh tiến độ theo thời gian thực và tự động cài đặt cho cả bản **NSIS Setup** lẫn bản **Portable `.exe`**. |
 | **CLI tiện dụng (`pyp`)** | Dễ dàng khởi tạo, kéo/đẩy bài cục bộ, tích hợp quy trình Git/CI với cờ `--json` và gọi trực tiếp bất kỳ phương thức Polygon API nào. |
@@ -81,14 +83,15 @@ pyp api methods
 1. Mở **PYP — Push Your Problem** (hoặc chạy `pyp ui` / `pyp app` trong terminal).
 2. Vào **Cài đặt (Settings)** -> **Thêm hồ sơ API**, nhập **API Key** & **API Secret** tạo từ [Polygon Settings -> API Keys](https://polygon.codeforces.com/settings), sau đó nhấn **Kiểm tra kết nối**.
 3. Chọn ngôn ngữ giao diện ưa thích (**Tiếng Việt**, English, 简体中文, 日本語, Русский) và giao diện Sáng/Tối.
-4. Duyệt danh sách bài từ Polygon, nhấn **Tải trước tất cả (Prefetch All)** để chuyển tab tức thì, hoặc mở **Thư mục cục bộ** để soạn đề đa ngôn ngữ với xem trước KaTeX trực tiếp và đẩy thẳng lên Polygon.
+4. Mở **Thư mục bài tập cục bộ**, chọn thư mục trống và checker. Giữ **Kèm thư viện** để có `testlib.h` và checker chuẩn dùng offline. Sửa và kiểm thử mẫu A+B trước khi xuất bản. Chỉ xác nhận **Tạo bài toán từ xa** nếu muốn tạo bài thật trên Polygon.
+5. Với bài trên Polygon, mở **Thông tin chung** → **Chia sẻ bài toán**, nhập tên người dùng và chọn **READ** hoặc **READ / WRITE**. Thay đổi có hiệu lực ngay, không cần commit; không thể sửa mục `OWNER` hoặc `@group` tại đây.
 
 ### Dòng lệnh (CLI)
 
 #### 1. Cấu hình Polygon API Key & Secret
 
 ```bash
-pyp auth add default --key <API_KEY> --secret <API_SECRET>
+pyp auth add default --key YOUR_API_KEY
 pyp auth test
 ```
 
@@ -101,18 +104,21 @@ export POLYGON_API_URL="https://polygon.codeforces.com/api"  # tùy chọn
 export POLYGON_PIN="1234"                                     # tùy chọn
 ```
 
-#### 2. Khởi tạo, kéo về & đẩy bài đa ngôn ngữ
+#### 2. Khởi tạo và xuất bản bài đa ngôn ngữ
 
 ```bash
-# Khởi tạo thư mục bài cục bộ với đề Tiếng Việt, Tiếng Anh và Tiếng Trung
-pyp init ./my-problem --name "Tổng hai số" --langs vi,en,zh
+# Xem các checker có sẵn và khởi tạo thư mục bài cục bộ
+pyp init --list-checkers
+pyp init ./my-problem --name my-problem --langs vi,en,zh --checker tokens
 
-# Kéo một bài có sẵn từ Polygon về thư mục cục bộ (bao gồm test ví dụ & đáp án)
-pyp pull 123456 ./my-problem
+# Sau khi sửa và kiểm thử: tạo bài thật trên Polygon và tải nội dung lên
+pyp publish ./my-problem --create
 
-# Đẩy các thay đổi từ máy lên Polygon và tự động commit
-pyp push 123456 ./my-problem --langs vi,en,zh --commit --message "Cập nhật đề bài và bộ test"
+# Thử lại hoặc cập nhật bài bằng ID đã lưu
+pyp publish ./my-problem
 ```
+
+ID bài mới được lưu trước khi tải nội dung lên. Nếu chỉ tải lên được một phần, giữ nguyên ID và chạy lại không kèm `--create`. Với bài có sẵn, vẫn dùng được `pyp pull <id> [dir]` và `pyp push <id> [dir]`.
 
 #### 3. Đổi ngôn ngữ hiển thị CLI
 
@@ -134,6 +140,7 @@ Mọi lệnh đều hỗ trợ cờ toàn cục `--lang <vi|en|zh|ja|ru>`, `--pr
 | `pyp config` | Xem hoặc đặt ngôn ngữ mặc định cho CLI & UI (`lang`, `show`) | `pyp config lang vi` |
 | `pyp init [dir]` | Khởi tạo thư mục bài Polygon đa ngôn ngữ cục bộ | `pyp init ./bai-a --langs vi,en` |
 | `pyp pull <id> [dir]` | Kéo toàn bộ bài từ Polygon về thư mục cục bộ | `pyp pull 123456 ./bai-a` |
+| `pyp publish [dir]` | Xuất bản theo ID đã lưu; `--create` cho phép tạo bài mới khi chưa có ID | `pyp publish ./bai-a --create` |
 | `pyp push <id> [dir]` | Đẩy thư mục cục bộ lên Polygon (hỗ trợ `--sections`, `--langs`, `--commit`) | `pyp push 123456 ./bai-a --commit` |
 | `pyp ui` / `pyp app` | Mở ứng dụng Desktop PYP (hoặc dùng `--web` để chạy máy chủ web cục bộ) | `pyp ui --dir ./bai-a` |
 | `pyp problems` / `pyp contest` | Liệt kê bài tập của bạn hoặc xem danh sách bài trong kỳ thi | `pyp problems list` / `pyp contest problems 54321` |
@@ -231,8 +238,6 @@ flowchart TB
 | [`@pyp/web`](../packages/web) | Giao diện Studio xây dựng bằng React + Vite + TypeScript + Tailwind CSS + KaTeX (hỗ trợ kép Electron IPC & HTTP) |
 | [`@pyp/desktop`](../packages/desktop) | Ứng dụng Electron Desktop độc lập với menu hệ thống, hộp thoại tệp/thư mục gốc, tự động cập nhật trong ứng dụng và đóng gói Windows `.exe` |
 
-> Toàn bộ monorepo vượt qua **86/86 bài kiểm thử tự động** (`vitest`) trên tất cả các gói.
-
 ---
 
 <a id="development"></a>
@@ -248,7 +253,7 @@ npm install
 # Biên dịch toàn bộ 6 gói theo thứ tự phụ thuộc
 npm run build
 
-# Chạy toàn bộ 86 bài kiểm thử trên tất cả các workspace
+# Chạy bộ kiểm thử trên tất cả các workspace
 npm test
 
 # Khởi chạy ứng dụng Desktop Electron ở máy cục bộ

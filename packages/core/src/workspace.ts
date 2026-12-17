@@ -1,7 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import yaml from 'js-yaml';
-import { PolygonClient } from './client.js';
+import { buildStarterKit } from './starter-kit.js';
+import { PolygonClient, sanitizeDownloadFilename } from './client.js';
 import type {
   CheckerTestVerdict,
   CommitResult,
@@ -163,6 +164,8 @@ export interface ProblemWorkspace {
 }
 
 export interface InitWorkspaceOptions {
+  checker?: string;
+  includeLibraries?: boolean;
   name?: string;
   problemId?: number;
   languages?: string[];
@@ -199,6 +202,8 @@ export interface PushWorkspaceOptions {
   commitMessage?: string;
   minorChanges?: boolean;
   stopOnError?: boolean;
+  /** Call `problem.clearScript` when `project.script` is empty and the script section is pushed. */
+  clearEmptyScript?: boolean;
   /** Used when passing an in-memory ProblemWorkspace to resolve resources/files from disk. */
   workspaceDir?: string;
   pin?: string;
@@ -257,22 +262,100 @@ const LANG_ALIAS_MAP: Record<string, string> = {
  */
 export function normalizePolygonLang(lang: string): string {
   const cleaned = lang.trim().toLowerCase();
-  return LANG_ALIAS_MAP[cleaned] ?? cleaned;
+  return Object.hasOwn(LANG_ALIAS_MAP, cleaned) ? LANG_ALIAS_MAP[cleaned] : cleaned;
 }
 
 function assertSafeFilename(name: string): string {
   const trimmed = name.trim();
-  if (
-    !trimmed ||
-    trimmed === '.' ||
-    trimmed === '..' ||
-    trimmed.includes('/') ||
-    trimmed.includes('\\') ||
-    trimmed.includes('\0')
-  ) {
+  if (sanitizeDownloadFilename(name) !== trimmed) {
     throw new Error(`Invalid filename: "${name}"`);
   }
   return trimmed;
+}
+
+function resolvePhysicalPath(filePath: string): string {
+  const suffix: string[] = [];
+  let ancestor = filePath;
+  while (true) {
+    try {
+      fs.lstatSync(ancestor);
+      return path.resolve(fs.realpathSync(ancestor), ...suffix.reverse());
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== 'ENOENT') throw err;
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) throw err;
+      if (fs.existsSync(parent)) {
+        const entry = fs.readdirSync(parent).find((name) => name === path.basename(ancestor));
+        if (entry !== undefined) {
+          throw new Error(`Path traversal detected through an unresolved symbolic link: "${filePath}"`);
+        }
+      }
+      suffix.push(path.basename(ancestor));
+      ancestor = parent;
+    }
+  }
+}
+
+function isOutsideRoot(rootDir: string, targetPath: string): boolean {
+  const relative = path.relative(rootDir, targetPath);
+  return !relative || relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+/**
+ * Resolves a relative path inside `rootDir` and throws if it escapes `rootDir`
+ * (e.g., via `../`, absolute paths, Windows drive paths, or null bytes).
+ */
+export function resolveContainedPath(rootDir: string, relPath: string): string {
+  const normalizedRoot = path.resolve(rootDir);
+  if (
+    typeof relPath !== 'string' ||
+    !relPath ||
+    /[\x00-\x1f\x7f]/.test(relPath) ||
+    path.isAbsolute(relPath) ||
+    path.win32.isAbsolute(relPath) ||
+    relPath.includes(':')
+  ) {
+    throw new Error(`Path traversal detected outside workspace root: "${relPath}"`);
+  }
+  const segments = relPath.replace(/\\/g, '/').split('/');
+  if (segments.some((segment, index) =>
+    segment && segment !== '.' && segment !== '..' &&
+    !(segment === 'aux' && index === 1 && segments[0] === 'files') &&
+    sanitizeDownloadFilename(segment) !== segment,
+  )) {
+    throw new Error(`Path traversal detected through an invalid workspace filename: "${relPath}"`);
+  }
+  const resolved = path.resolve(normalizedRoot, ...segments);
+  if (isOutsideRoot(normalizedRoot, resolved)) {
+    throw new Error(`Path traversal detected outside workspace root: "${relPath}"`);
+  }
+  if (isOutsideRoot(resolvePhysicalPath(normalizedRoot), resolvePhysicalPath(resolved))) {
+    throw new Error(`Path traversal detected through a symbolic link outside workspace root: "${relPath}"`);
+  }
+  return resolved;
+}
+
+function pruneDirectoryEntries(
+  rootDir: string,
+  relativeDir: string,
+  keepNames: ReadonlySet<string>,
+  mode: 'files' | 'dirs',
+): void {
+  const dirPath = resolveContainedPath(rootDir, relativeDir);
+  if (!fs.existsSync(dirPath)) return;
+  for (const entryName of fs.readdirSync(dirPath)) {
+    if (keepNames.has(entryName)) continue;
+    if ((relativeDir === 'tests' || relativeDir.startsWith('tests/')) && !/^\d+\.(in|ans)$/.test(entryName)) continue;
+    const full = resolveContainedPath(rootDir, `${relativeDir}/${entryName}`);
+    const stat = fs.lstatSync(full);
+    if (stat.isSymbolicLink()) {
+      fs.unlinkSync(full);
+    } else if (mode === 'dirs' && stat.isDirectory()) {
+      fs.rmSync(full, { recursive: true, force: true });
+    } else if (mode === 'files' && stat.isFile()) {
+      fs.rmSync(full, { force: true });
+    }
+  }
 }
 
 function isLikelyBinaryBuffer(buf: Buffer): boolean {
@@ -344,20 +427,6 @@ function buildStarterStatement(lang: string, problemName: string): WorkspaceStat
   }
 }
 
-const STARTER_SOLUTION_CPP = `#include <bits/stdc++.h>
-using namespace std;
-
-int main() {
-    ios::sync_with_stdio(false);
-    cin.tie(nullptr);
-    long long a, b;
-    if (cin >> a >> b) {
-        cout << (a + b) << '\\n';
-    }
-    return 0;
-}
-`;
-
 function findManifestPath(dir: string): { filePath: string; format: WorkspaceManifestFormat } | null {
   const candidates: Array<{ file: string; format: WorkspaceManifestFormat }> = [
     { file: 'problem.json', format: 'json' },
@@ -365,7 +434,7 @@ function findManifestPath(dir: string): { filePath: string; format: WorkspaceMan
     { file: 'problem.yml', format: 'yaml' },
   ];
   for (const candidate of candidates) {
-    const full = path.join(dir, candidate.file);
+    const full = resolveContainedPath(dir, candidate.file);
     if (fs.existsSync(full)) {
       return { filePath: full, format: candidate.format };
     }
@@ -388,7 +457,15 @@ function writeTextFile(filePath: string, content: string): void {
 }
 
 function padTestIndex(index: number): string {
+  if (!Number.isSafeInteger(index) || index < 1) {
+    throw new Error(`Test index must be a positive safe integer: ${index}`);
+  }
   return String(index).padStart(2, '0');
+}
+
+function testDataPath(testset: string, defaultTestset: string, index: number, extension: 'in' | 'ans'): string {
+  const prefix = testset === defaultTestset ? 'tests' : `tests/${assertSafeFilename(testset)}`;
+  return `${prefix}/${padTestIndex(index)}.${extension}`;
 }
 
 /**
@@ -404,10 +481,11 @@ export async function initProblemWorkspace(
   }
 
   const name = options.name?.trim() || path.basename(rootDir) || 'New Problem';
+  const kit = buildStarterKit(options);
   const rawLangs = options.languages && options.languages.length > 0 ? options.languages : ['english'];
   const langs = [...new Set(rawLangs.map(normalizePolygonLang).filter(Boolean))];
 
-  const statements: Record<string, WorkspaceStatement> = {};
+  const statements: Record<string, WorkspaceStatement> = Object.create(null) as Record<string, WorkspaceStatement>;
   for (const lang of langs) {
     statements[lang] = buildStarterStatement(lang, name);
   }
@@ -427,26 +505,20 @@ export async function initProblemWorkspace(
     tags: [],
     generalDescription: '',
     generalTutorial: '',
-    checker: 'std::ncmp.cpp',
+    checker: kit.checker,
+    validator: kit.validator,
+    interactor: kit.interactor,
     groupsEnabled: false,
     pointsEnabled: false,
     statements,
     resources: [],
     files: {
-      source: [],
-      resource: [],
-      aux: [],
+      source: kit.files.filter((file) => file.type === 'source'),
+      resource: kit.files.filter((file) => file.type === 'resource'),
+      aux: kit.files.filter((file) => file.type === 'aux'),
     },
-    solutions: [
-      {
-        name: 'main.cpp',
-        tag: 'MA',
-        sourceType: 'cpp.gcc14-64-msys2-g++23',
-        content: STARTER_SOLUTION_CPP,
-        relativePath: 'solutions/main.cpp',
-      },
-    ],
-    script: '',
+    solutions: kit.solutions,
+    script: kit.script,
     tests: [
       {
         index: 1,
@@ -463,7 +535,15 @@ export async function initProblemWorkspace(
     checkerTests: [],
   };
 
-  return saveProblemWorkspace(rootDir, project, { format: options.format });
+  const localFiles = Object.entries(kit.localFiles).map(([relativePath, content]) => ({
+    filePath: resolveContainedPath(rootDir, relativePath),
+    content,
+  }));
+  const saved = await saveProblemWorkspace(rootDir, project, { format: options.format });
+  for (const { filePath, content } of localFiles) {
+    writeTextFile(filePath, content);
+  }
+  return saved;
 }
 
 interface ManifestData {
@@ -480,6 +560,7 @@ interface ManifestData {
   groupsEnabled?: boolean;
   pointsEnabled?: boolean;
   treatPointsFromCheckerAsPercent?: boolean;
+  resources?: WorkspaceResource[];
   files?: {
     source?: Array<Omit<WorkspaceFileEntry, 'content'>>;
     resource?: Array<Omit<WorkspaceFileEntry, 'content'>>;
@@ -517,24 +598,25 @@ export async function saveProblemWorkspace(
 ): Promise<ProblemWorkspace> {
   const rootDir = path.resolve(dir);
   fs.mkdirSync(rootDir, { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'meta'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'statements'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'resources'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'files', 'source'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'files', 'resource'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'files', 'aux'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'solutions'), { recursive: true });
-  fs.mkdirSync(path.join(rootDir, 'tests'), { recursive: true });
+  const existing = findManifestPath(rootDir);
+  const previousManifest = existing
+    ? (existing.format === 'yaml'
+        ? yaml.load(fs.readFileSync(existing.filePath, 'utf8'))
+        : JSON.parse(fs.readFileSync(existing.filePath, 'utf8'))) as ManifestData
+    : undefined;
+  for (const relativeDir of ['meta', 'statements', 'resources', 'files/source', 'files/resource', 'files/aux', 'solutions', 'tests']) {
+    fs.mkdirSync(resolveContainedPath(rootDir, relativeDir), { recursive: true });
+  }
 
   // 1. Meta files
-  writeTextFile(path.join(rootDir, 'meta', 'description.txt'), project.generalDescription ?? '');
-  writeTextFile(path.join(rootDir, 'meta', 'tutorial.txt'), project.generalTutorial ?? '');
+  writeTextFile(resolveContainedPath(rootDir, 'meta/description.txt'), project.generalDescription ?? '');
+  writeTextFile(resolveContainedPath(rootDir, 'meta/tutorial.txt'), project.generalTutorial ?? '');
 
   // 2. Statements per language
-  const normalizedStatements: Record<string, WorkspaceStatement> = {};
+  const normalizedStatements: Record<string, WorkspaceStatement> = Object.create(null) as Record<string, WorkspaceStatement>;
   for (const [rawLang, stmt] of Object.entries(project.statements ?? {})) {
     const lang = assertSafeFilename(normalizePolygonLang(stmt.lang || rawLang));
-    const stmtDir = path.join(rootDir, 'statements', lang);
+    const stmtDir = resolveContainedPath(rootDir, `statements/${lang}`);
     fs.mkdirSync(stmtDir, { recursive: true });
 
     const cleanStmt: WorkspaceStatement = {
@@ -562,27 +644,33 @@ export async function saveProblemWorkspace(
     if (cleanStmt.showCautionsAndGrammaticalFixes !== undefined) {
       metaJson.showCautionsAndGrammaticalFixes = cleanStmt.showCautionsAndGrammaticalFixes;
     }
-    writeTextFile(path.join(stmtDir, 'statement.json'), JSON.stringify(metaJson, null, 2) + '\n');
-    writeTextFile(path.join(stmtDir, 'legend.tex'), cleanStmt.legend);
-    writeTextFile(path.join(stmtDir, 'input.tex'), cleanStmt.input);
-    writeTextFile(path.join(stmtDir, 'output.tex'), cleanStmt.output);
-    writeTextFile(path.join(stmtDir, 'notes.tex'), cleanStmt.notes);
-    writeTextFile(path.join(stmtDir, 'tutorial.tex'), cleanStmt.tutorial);
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/statement.json`), JSON.stringify(metaJson, null, 2) + '\n');
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/legend.tex`), cleanStmt.legend);
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/input.tex`), cleanStmt.input);
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/output.tex`), cleanStmt.output);
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/notes.tex`), cleanStmt.notes);
+    writeTextFile(resolveContainedPath(rootDir, `statements/${lang}/tutorial.tex`), cleanStmt.tutorial);
 
-    const interactionPath = path.join(stmtDir, 'interaction.tex');
+    const interactionPath = resolveContainedPath(rootDir, `statements/${lang}/interaction.tex`);
     if (cleanStmt.interaction !== undefined) {
       writeTextFile(interactionPath, cleanStmt.interaction);
     } else if (fs.existsSync(interactionPath)) {
       fs.rmSync(interactionPath, { force: true });
     }
 
-    const scoringPath = path.join(stmtDir, 'scoring.tex');
+    const scoringPath = resolveContainedPath(rootDir, `statements/${lang}/scoring.tex`);
     if (cleanStmt.scoring !== undefined) {
       writeTextFile(scoringPath, cleanStmt.scoring);
     } else if (fs.existsSync(scoringPath)) {
       fs.rmSync(scoringPath, { force: true });
     }
   }
+  pruneDirectoryEntries(
+    rootDir,
+    'statements',
+    new Set(Object.keys(normalizedStatements)),
+    'dirs',
+  );
 
   // 3. Problem files (source / resource / aux)
   const manifestFiles: NonNullable<ManifestData['files']> = {
@@ -593,10 +681,12 @@ export async function saveProblemWorkspace(
   const fileCategories: ProblemFileType[] = ['source', 'resource', 'aux'];
   for (const cat of fileCategories) {
     const list = project.files?.[cat] ?? [];
+    const keptNames = new Set<string>();
     for (const entry of list) {
       const safeName = assertSafeFilename(entry.name);
+      keptNames.add(safeName);
       const relPath = `files/${cat}/${safeName}`;
-      const absPath = path.join(rootDir, 'files', cat, safeName);
+      const absPath = resolveContainedPath(rootDir, relPath);
       if (entry.content !== undefined && !entry.isBinary) {
         writeTextFile(absPath, entry.content);
       }
@@ -609,14 +699,17 @@ export async function saveProblemWorkspace(
         resourceAdvancedProperties: entry.resourceAdvancedProperties,
       });
     }
+    pruneDirectoryEntries(rootDir, `files/${cat}`, keptNames, 'files');
   }
 
   // 4. Solutions
   const manifestSolutions: NonNullable<ManifestData['solutions']> = [];
+  const keptSolutionNames = new Set<string>();
   for (const sol of project.solutions ?? []) {
     const safeName = assertSafeFilename(sol.name);
+    keptSolutionNames.add(safeName);
     const relPath = `solutions/${safeName}`;
-    const absPath = path.join(rootDir, 'solutions', safeName);
+    const absPath = resolveContainedPath(rootDir, relPath);
     if (sol.content !== undefined) {
       writeTextFile(absPath, sol.content);
     }
@@ -628,13 +721,23 @@ export async function saveProblemWorkspace(
       extraTags: sol.extraTags,
     });
   }
+  pruneDirectoryEntries(rootDir, 'solutions', keptSolutionNames, 'files');
 
   // 5. Generator script
-  writeTextFile(path.join(rootDir, 'script.txt'), project.script ?? '');
+  writeTextFile(resolveContainedPath(rootDir, 'script.txt'), project.script ?? '');
 
   // 6. Tests
   const manifestTests: NonNullable<ManifestData['tests']> = [];
+  const keptTestFiles = new Set<string>();
+  const testset = project.testset || 'tests';
+  const keptTestsets = new Map<string, Set<string>>();
   for (const test of project.tests ?? []) {
+    const testTestset = test.testset || testset;
+    padTestIndex(test.index);
+    const testFiles = testTestset === testset
+      ? keptTestFiles
+      : keptTestsets.get(testTestset) ?? new Set<string>();
+    if (testTestset !== testset) keptTestsets.set(testTestset, testFiles);
     const testEntry: Omit<WorkspaceTestEntry, 'input' | 'answer'> & {
       inputFile?: string;
       answerFile?: string;
@@ -652,24 +755,37 @@ export async function saveProblemWorkspace(
       group: test.group,
       points: test.points,
     };
-    if (test.input !== undefined && (test.manual || test.useInStatements)) {
+    if (test.input !== undefined) {
       const fileName = `${padTestIndex(test.index)}.in`;
-      writeTextFile(path.join(rootDir, 'tests', fileName), test.input);
-      testEntry.inputFile = `tests/${fileName}`;
+      testFiles.add(fileName);
+      testEntry.inputFile = testDataPath(testTestset, testset, test.index, 'in');
+      writeTextFile(resolveContainedPath(rootDir, testEntry.inputFile), test.input);
     }
     if (test.answer !== undefined) {
       const ansFileName = `${padTestIndex(test.index)}.ans`;
-      writeTextFile(path.join(rootDir, 'tests', ansFileName), test.answer);
-      testEntry.answerFile = `tests/${ansFileName}`;
+      testFiles.add(ansFileName);
+      testEntry.answerFile = testDataPath(testTestset, testset, test.index, 'ans');
+      writeTextFile(resolveContainedPath(rootDir, testEntry.answerFile), test.answer);
     }
     manifestTests.push(testEntry);
   }
+  pruneDirectoryEntries(rootDir, 'tests', keptTestFiles, 'files');
+  for (const entry of fs.readdirSync(resolveContainedPath(rootDir, 'tests'), { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    pruneDirectoryEntries(rootDir, `tests/${assertSafeFilename(entry.name)}`, keptTestsets.get(entry.name) ?? new Set(), 'files');
+  }
 
   // 7. Scan resources directory
+  const keptResources = new Set((project.resources ?? []).map((resource) => assertSafeFilename(resource.name)));
+  for (const resource of previousManifest?.resources ?? []) {
+    const name = assertSafeFilename(resource.name);
+    if (!keptResources.has(name)) {
+      fs.rmSync(resolveContainedPath(rootDir, `resources/${name}`), { force: true });
+    }
+  }
   const resources = listResourcesInDir(rootDir);
 
   // 8. Write manifest (preserve existing yaml/json format unless overridden)
-  const existing = findManifestPath(rootDir);
   const format: WorkspaceManifestFormat = options.format ?? existing?.format ?? 'json';
   const manifestFile = format === 'yaml' ? 'problem.yaml' : 'problem.json';
   const manifestData: ManifestData = {
@@ -686,6 +802,7 @@ export async function saveProblemWorkspace(
     groupsEnabled: project.groupsEnabled,
     pointsEnabled: project.pointsEnabled,
     treatPointsFromCheckerAsPercent: project.treatPointsFromCheckerAsPercent,
+    resources,
     files: manifestFiles,
     solutions: manifestSolutions,
     tests: manifestTests,
@@ -698,7 +815,12 @@ export async function saveProblemWorkspace(
     format === 'yaml'
       ? yaml.dump(manifestData, { noRefs: true, lineWidth: 120 })
       : JSON.stringify(manifestData, null, 2) + '\n';
-  writeTextFile(path.join(rootDir, manifestFile), serialized);
+  writeTextFile(resolveContainedPath(rootDir, manifestFile), serialized);
+  for (const otherManifest of ['problem.json', 'problem.yaml', 'problem.yml']) {
+    if (otherManifest !== manifestFile) {
+      fs.rmSync(resolveContainedPath(rootDir, otherManifest), { force: true });
+    }
+  }
 
   return {
     ...project,
@@ -710,12 +832,12 @@ export async function saveProblemWorkspace(
 }
 
 function listResourcesInDir(rootDir: string): WorkspaceResource[] {
-  const resDir = path.join(rootDir, 'resources');
+  const resDir = resolveContainedPath(rootDir, 'resources');
   if (!fs.existsSync(resDir)) return [];
   const names = fs.readdirSync(resDir).sort();
   const out: WorkspaceResource[] = [];
   for (const name of names) {
-    const full = path.join(resDir, name);
+    const full = resolveContainedPath(rootDir, `resources/${assertSafeFilename(name)}`);
     const stat = fs.statSync(full);
     if (stat.isFile()) {
       out.push({
@@ -738,9 +860,9 @@ export async function saveWorkspaceResourceFile(
 ): Promise<WorkspaceResource & { path: string }> {
   const rootDir = path.resolve(dir);
   const safeName = assertSafeFilename(name);
-  const resDir = path.join(rootDir, 'resources');
+  const resDir = resolveContainedPath(rootDir, 'resources');
   fs.mkdirSync(resDir, { recursive: true });
-  const targetPath = path.join(resDir, safeName);
+  const targetPath = resolveContainedPath(rootDir, `resources/${safeName}`);
   const buf = Buffer.isBuffer(data) ? data : Buffer.from(data);
   fs.writeFileSync(targetPath, buf);
   return {
@@ -771,20 +893,20 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
     throw new Error(`Invalid problem manifest in "${found.filePath}"`);
   }
 
-  const generalDescription = readTextIfExists(path.join(rootDir, 'meta', 'description.txt')) ?? '';
-  const generalTutorial = readTextIfExists(path.join(rootDir, 'meta', 'tutorial.txt')) ?? '';
-  const script = readTextIfExists(path.join(rootDir, 'script.txt')) ?? '';
+  const generalDescription = readTextIfExists(resolveContainedPath(rootDir, 'meta/description.txt')) ?? '';
+  const generalTutorial = readTextIfExists(resolveContainedPath(rootDir, 'meta/tutorial.txt')) ?? '';
+  const script = readTextIfExists(resolveContainedPath(rootDir, 'script.txt')) ?? '';
 
   // Load statements
-  const statements: Record<string, WorkspaceStatement> = {};
-  const stmtRoot = path.join(rootDir, 'statements');
+  const statements: Record<string, WorkspaceStatement> = Object.create(null) as Record<string, WorkspaceStatement>;
+  const stmtRoot = resolveContainedPath(rootDir, 'statements');
   if (fs.existsSync(stmtRoot)) {
     for (const langDirName of fs.readdirSync(stmtRoot).sort()) {
-      const langDir = path.join(stmtRoot, langDirName);
+      const langDir = resolveContainedPath(rootDir, `statements/${assertSafeFilename(langDirName)}`);
       if (!fs.statSync(langDir).isDirectory()) continue;
 
       let meta: Partial<WorkspaceStatement> = {};
-      const metaRaw = readTextIfExists(path.join(langDir, 'statement.json'));
+      const metaRaw = readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/statement.json`));
       if (metaRaw) {
         try {
           meta = JSON.parse(metaRaw) as Partial<WorkspaceStatement>;
@@ -798,13 +920,13 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
         lang,
         encoding: meta.encoding || 'UTF-8',
         name: meta.name ?? '',
-        legend: readTextIfExists(path.join(langDir, 'legend.tex')) ?? '',
-        input: readTextIfExists(path.join(langDir, 'input.tex')) ?? '',
-        output: readTextIfExists(path.join(langDir, 'output.tex')) ?? '',
-        interaction: readTextIfExists(path.join(langDir, 'interaction.tex')),
-        scoring: readTextIfExists(path.join(langDir, 'scoring.tex')),
-        notes: readTextIfExists(path.join(langDir, 'notes.tex')) ?? '',
-        tutorial: readTextIfExists(path.join(langDir, 'tutorial.tex')) ?? '',
+        legend: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/legend.tex`)) ?? '',
+        input: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/input.tex`)) ?? '',
+        output: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/output.tex`)) ?? '',
+        interaction: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/interaction.tex`)),
+        scoring: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/scoring.tex`)),
+        notes: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/notes.tex`)) ?? '',
+        tutorial: readTextIfExists(resolveContainedPath(rootDir, `statements/${langDirName}/tutorial.tex`)) ?? '',
         showInReview: meta.showInReview,
         showCautionsAndGrammaticalFixes: meta.showCautionsAndGrammaticalFixes,
       };
@@ -823,7 +945,9 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
     for (const entry of manifestList) {
       const safeName = assertSafeFilename(entry.name);
       seen.add(safeName);
-      const absPath = path.join(rootDir, 'files', cat, safeName);
+      const absPath = entry.relativePath
+        ? resolveContainedPath(rootDir, entry.relativePath)
+        : resolveContainedPath(rootDir, `files/${cat}/${safeName}`);
       let content: string | undefined;
       let isBinary = entry.isBinary;
       if (fs.existsSync(absPath)) {
@@ -845,11 +969,11 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
     }
 
     // Also include untracked files physically present in files/<cat>/
-    const catDir = path.join(rootDir, 'files', cat);
+    const catDir = resolveContainedPath(rootDir, `files/${cat}`);
     if (fs.existsSync(catDir)) {
       for (const diskName of fs.readdirSync(catDir).sort()) {
         if (seen.has(diskName)) continue;
-        const absPath = path.join(catDir, diskName);
+        const absPath = resolveContainedPath(rootDir, `files/${cat}/${assertSafeFilename(diskName)}`);
         if (!fs.statSync(absPath).isFile()) continue;
         const buf = fs.readFileSync(absPath);
         const binary = isLikelyBinaryBuffer(buf);
@@ -870,7 +994,9 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
   for (const sol of parsed.solutions ?? []) {
     const safeName = assertSafeFilename(sol.name);
     seenSolutions.add(safeName);
-    const absPath = path.join(rootDir, 'solutions', safeName);
+    const absPath = sol.relativePath
+      ? resolveContainedPath(rootDir, sol.relativePath)
+      : resolveContainedPath(rootDir, `solutions/${safeName}`);
     const content = readTextIfExists(absPath);
     solutions.push({
       ...sol,
@@ -879,11 +1005,11 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
       relativePath: `solutions/${safeName}`,
     });
   }
-  const solDir = path.join(rootDir, 'solutions');
+  const solDir = resolveContainedPath(rootDir, 'solutions');
   if (fs.existsSync(solDir)) {
     for (const diskName of fs.readdirSync(solDir).sort()) {
       if (seenSolutions.has(diskName)) continue;
-      const absPath = path.join(solDir, diskName);
+      const absPath = resolveContainedPath(rootDir, `solutions/${assertSafeFilename(diskName)}`);
       if (!fs.statSync(absPath).isFile()) continue;
       solutions.push({
         name: diskName,
@@ -897,18 +1023,20 @@ export async function loadProblemWorkspace(dir: string): Promise<ProblemWorkspac
   // Load tests
   const tests: WorkspaceTestEntry[] = [];
   for (const rawTest of parsed.tests ?? []) {
+    padTestIndex(rawTest.index);
+    const testset = rawTest.testset || parsed.testset || 'tests';
     let input = rawTest.input;
-    if (input === undefined && (rawTest.manual || rawTest.inputFile || rawTest.useInStatements)) {
+    if (input === undefined) {
       const candidatePath = rawTest.inputFile
-        ? path.join(rootDir, rawTest.inputFile)
-        : path.join(rootDir, 'tests', `${padTestIndex(rawTest.index)}.in`);
+        ? resolveContainedPath(rootDir, rawTest.inputFile)
+        : resolveContainedPath(rootDir, testDataPath(testset, parsed.testset || 'tests', rawTest.index, 'in'));
       input = readTextIfExists(candidatePath);
     }
     let answer = rawTest.answer;
     if (answer === undefined) {
       const answerPath = rawTest.answerFile
-        ? path.join(rootDir, rawTest.answerFile)
-        : path.join(rootDir, 'tests', `${padTestIndex(rawTest.index)}.ans`);
+        ? resolveContainedPath(rootDir, rawTest.answerFile)
+        : resolveContainedPath(rootDir, testDataPath(testset, parsed.testset || 'tests', rawTest.index, 'ans'));
       answer = readTextIfExists(answerPath);
     }
     const { inputFile: _ignoredInput, answerFile: _ignoredAnswer, ...rest } = rawTest;
@@ -980,6 +1108,7 @@ export async function pullProblemFromPolygon(
   const includeJudgeTests = options.includeJudgeTests ?? true;
 
   fs.mkdirSync(rootDir, { recursive: true });
+  const existingProject = hasProblemWorkspace(rootDir) ? await loadProblemWorkspace(rootDir) : undefined;
 
   const info = await client.problemInfo({ problemId, pin });
   const [
@@ -994,20 +1123,20 @@ export async function pullProblemFromPolygon(
     interactor,
   ] = await Promise.all([
     optionalCall(() => client.problemsList({ id: problemId }), []),
-    optionalCall(() => client.problemNote({ problemId, pin }), undefined),
-    optionalCall(() => client.problemViewTags({ problemId, pin }), []),
-    optionalCall(() => client.problemViewGeneralDescription({ problemId, pin }), ''),
-    optionalCall(() => client.problemViewGeneralTutorial({ problemId, pin }), ''),
-    optionalCall(() => client.problemStatements({ problemId, pin }), {}),
-    optionalCall(() => client.problemChecker({ problemId, pin }), ''),
-    optionalCall(() => client.problemValidator({ problemId, pin }), ''),
-    optionalCall(() => client.problemInteractor({ problemId, pin }), ''),
+    optionalCall(() => client.problemNote({ problemId, pin }), existingProject?.note),
+    optionalCall(() => client.problemViewTags({ problemId, pin }), existingProject?.tags ?? []),
+    optionalCall(() => client.problemViewGeneralDescription({ problemId, pin }), existingProject?.generalDescription ?? ''),
+    optionalCall(() => client.problemViewGeneralTutorial({ problemId, pin }), existingProject?.generalTutorial ?? ''),
+    optionalCall(() => client.problemStatements({ problemId, pin }), existingProject?.statements ?? {}),
+    optionalCall(() => client.problemChecker({ problemId, pin }), existingProject?.checker ?? ''),
+    optionalCall(() => client.problemValidator({ problemId, pin }), existingProject?.validator ?? ''),
+    optionalCall(() => client.problemInteractor({ problemId, pin }), existingProject?.interactor ?? ''),
   ]);
 
   const problemMeta = problemList.find((p) => p.id === problemId);
 
   // Convert statements
-  const statements: Record<string, WorkspaceStatement> = {};
+  const statements: Record<string, WorkspaceStatement> = Object.create(null) as Record<string, WorkspaceStatement>;
   for (const [lang, stmt] of Object.entries(statementsMap)) {
     const normLang = normalizePolygonLang(lang);
     statements[normLang] = {
@@ -1030,11 +1159,14 @@ export async function pullProblemFromPolygon(
   if (includeResources) {
     const remoteResources = await optionalCall(
       () => client.problemStatementResources({ problemId, pin }),
-      [],
+      null,
     );
-    for (const res of remoteResources) {
+    const keptResources = new Set<string>();
+    for (const res of remoteResources ?? []) {
+      const safeName = assertSafeFilename(res.name);
+      resolveContainedPath(rootDir, `resources/${safeName}`);
+      keptResources.add(safeName);
       try {
-        const safeName = assertSafeFilename(res.name);
         const downloaded = await client.problemViewStatementResource({
           problemId,
           name: safeName,
@@ -1045,21 +1177,30 @@ export async function pullProblemFromPolygon(
         // Ignore individual resource download failures so rest of pull succeeds
       }
     }
+    if (remoteResources !== null) {
+      pruneDirectoryEntries(rootDir, 'resources', keptResources, 'files');
+    }
   }
 
   // Pull problem files
-  const files: ProblemWorkspace['files'] = { source: [], resource: [], aux: [] };
+  const files: ProblemWorkspace['files'] = {
+    source: [...(existingProject?.files.source ?? [])],
+    resource: [...(existingProject?.files.resource ?? [])],
+    aux: [...(existingProject?.files.aux ?? [])],
+  };
   if (includeFiles) {
     const remoteFiles = await optionalCall(
       () => client.problemFiles({ problemId, pin }),
-      { resourceFiles: [], sourceFiles: [], auxFiles: [] },
+      null,
     );
-    const pairs: Array<[ProblemFileType, typeof remoteFiles.sourceFiles]> = [
-      ['source', remoteFiles.sourceFiles ?? []],
-      ['resource', remoteFiles.resourceFiles ?? []],
-      ['aux', remoteFiles.auxFiles ?? []],
-    ];
+    const pairs = [
+      ['source', remoteFiles?.sourceFiles ?? []],
+      ['resource', remoteFiles?.resourceFiles ?? []],
+      ['aux', remoteFiles?.auxFiles ?? []],
+    ] as const;
     for (const [type, list] of pairs) {
+      if (remoteFiles === null) continue;
+      files[type] = [];
       for (const fileMeta of list) {
         const safeName = assertSafeFilename(fileMeta.name);
         const downloaded = await optionalCall(
@@ -1069,13 +1210,18 @@ export async function pullProblemFromPolygon(
         let content: string | undefined;
         let isBinary = false;
         if (downloaded) {
-          const absPath = path.join(rootDir, 'files', type, safeName);
+          const absPath = resolveContainedPath(rootDir, `files/${type}/${safeName}`);
           fs.mkdirSync(path.dirname(absPath), { recursive: true });
           fs.writeFileSync(absPath, downloaded.data);
           isBinary = isLikelyBinaryBuffer(downloaded.data);
           if (!isBinary) {
             content = downloaded.data.toString('utf8');
           }
+        } else {
+          const previous = existingProject?.files[type].find((entry) => entry.name === safeName);
+          if (!previous) throw new Error(`Failed to download ${type} file "${safeName}"`);
+          content = previous.content;
+          isBinary = previous.isBinary ?? false;
         }
         files[type].push({
           name: safeName,
@@ -1091,15 +1237,17 @@ export async function pullProblemFromPolygon(
   }
 
   // Pull solutions
-  const solutions: WorkspaceSolutionEntry[] = [];
+  let solutions: WorkspaceSolutionEntry[] = existingProject?.solutions ?? [];
   if (includeSolutions) {
-    const remoteSolutions = await optionalCall(() => client.problemSolutions({ problemId, pin }), []);
-    for (const sol of remoteSolutions) {
+    const remoteSolutions = await optionalCall(() => client.problemSolutions({ problemId, pin }), null);
+    if (remoteSolutions !== null) solutions = [];
+    for (const sol of remoteSolutions ?? []) {
       const safeName = assertSafeFilename(sol.name);
       const content = await optionalCall(
         () => client.problemViewSolution({ problemId, name: safeName, pin }),
-        undefined,
+        existingProject?.solutions.find((entry) => entry.name === safeName)?.content,
       );
+      if (content === undefined) throw new Error(`Failed to download solution "${safeName}"`);
       solutions.push({
         name: safeName,
         tag: sol.tag,
@@ -1111,39 +1259,47 @@ export async function pullProblemFromPolygon(
   }
 
   // Pull script, tests, test groups
-  const script = await optionalCall(() => client.problemScript({ problemId, testset, pin }), '');
+  const script = await optionalCall(() => client.problemScript({ problemId, testset, pin }), existingProject?.script ?? '');
 
-  const tests: WorkspaceTestEntry[] = [];
-  let pointsEnabled = false;
+  let tests: WorkspaceTestEntry[] = existingProject?.tests ?? [];
+  let pointsEnabled = existingProject?.pointsEnabled ?? false;
   if (includeTests) {
     const remoteTests = await optionalCall(
       () => client.problemTests({ problemId, testset, pin }),
-      [],
+      null,
     );
-    for (const t of remoteTests) {
+    if (remoteTests !== null) {
+      tests = [];
+      pointsEnabled = false;
+    }
+    for (const t of remoteTests ?? []) {
       if (t.points !== undefined) pointsEnabled = true;
       let input = t.input;
-      if (t.manual && input === undefined && t.inputBase64) {
+      if (input === undefined && t.inputBase64 !== undefined) {
         input = Buffer.from(t.inputBase64, 'base64').toString('utf8');
       }
-      let answer: string | undefined;
-      if (t.useInStatements) {
+      const previousTest = existingProject?.tests.find((test) => test.index === t.index && (test.testset || testset) === testset);
+      let answer = previousTest?.answer;
+      if (t.manual || t.useInStatements) {
         const [fetchedInput, fetchedAnswer] = await Promise.all([
-          !input
+          input === undefined
             ? optionalCall(
                 () => client.problemTestInput({ problemId, testset, testIndex: t.index, pin }),
-                undefined,
+                previousTest?.input,
               )
             : Promise.resolve(undefined),
-          optionalCall(
+          t.useInStatements ? optionalCall(
             () => client.problemTestAnswer({ problemId, testset, testIndex: t.index, pin }),
-            undefined,
-          ),
+            previousTest?.answer,
+          ) : Promise.resolve(undefined),
         ]);
-        if (!input && fetchedInput !== undefined) {
+        if (input === undefined && fetchedInput !== undefined) {
           input = fetchedInput;
         }
-        answer = fetchedAnswer;
+        if (fetchedAnswer !== undefined) answer = fetchedAnswer;
+      }
+      if (t.manual && input === undefined) {
+        throw new Error(`Failed to download input for manual test ${testset}#${t.index}`);
       }
       tests.push({
         index: t.index,
@@ -1164,11 +1320,12 @@ export async function pullProblemFromPolygon(
     }
   }
 
-  let groupsEnabled = false;
-  const testGroups: WorkspaceTestGroupEntry[] = [];
+  let groupsEnabled = existingProject?.groupsEnabled ?? false;
+  let testGroups: WorkspaceTestGroupEntry[] = existingProject?.testGroups ?? [];
   try {
     const remoteGroups = await client.problemViewTestGroup({ problemId, testset, pin });
     if (Array.isArray(remoteGroups)) {
+      testGroups = [];
       groupsEnabled = remoteGroups.length > 0;
       for (const g of remoteGroups) {
         testGroups.push({
@@ -1181,16 +1338,16 @@ export async function pullProblemFromPolygon(
       }
     }
   } catch {
-    groupsEnabled = false;
+    groupsEnabled = existingProject?.groupsEnabled ?? false;
   }
 
   // Pull validator & checker tests
-  let validatorTests: WorkspaceValidatorTestEntry[] = [];
-  let checkerTests: WorkspaceCheckerTestEntry[] = [];
+  let validatorTests: WorkspaceValidatorTestEntry[] = existingProject?.validatorTests ?? [];
+  let checkerTests: WorkspaceCheckerTestEntry[] = existingProject?.checkerTests ?? [];
   if (includeJudgeTests) {
     const remoteValTests = await optionalCall(
       () => client.problemValidatorTests({ problemId, pin }),
-      [],
+      existingProject?.validatorTests ?? [],
     );
     validatorTests = remoteValTests.map((vt) => ({
       index: vt.index,
@@ -1202,7 +1359,7 @@ export async function pullProblemFromPolygon(
 
     const remoteChkTests = await optionalCall(
       () => client.problemCheckerTests({ problemId, pin }),
-      [],
+      existingProject?.checkerTests ?? [],
     );
     checkerTests = remoteChkTests.map((ct) => ({
       index: ct.index,
@@ -1365,7 +1522,7 @@ export async function pushProblemToPolygon(
         pin,
       });
     });
-    if (project.tags && project.tags.length > 0) {
+    if (Array.isArray(project.tags)) {
       await runStep('meta', 'problem.saveTags', project.tags.join(','), async () => {
         await client.problemSaveTags({
           problemId,
@@ -1392,7 +1549,7 @@ export async function pushProblemToPolygon(
         await runStep('files', 'problem.saveFile', `${cat}/${entry.name}`, async () => {
           let payload: string | Buffer | undefined = entry.content;
           if (payload === undefined && workspaceDir) {
-            const absPath = path.join(workspaceDir, 'files', cat, assertSafeFilename(entry.name));
+            const absPath = resolveContainedPath(workspaceDir, `files/${cat}/${assertSafeFilename(entry.name)}`);
             if (fs.existsSync(absPath)) {
               const buf = fs.readFileSync(absPath);
               payload = entry.isBinary || isLikelyBinaryBuffer(buf) ? buf : buf.toString('utf8');
@@ -1469,8 +1626,11 @@ export async function pushProblemToPolygon(
         let content = sol.content;
         if (content === undefined && workspaceDir) {
           content = readTextIfExists(
-            path.join(workspaceDir, 'solutions', assertSafeFilename(sol.name)),
+            resolveContainedPath(workspaceDir, `solutions/${assertSafeFilename(sol.name)}`),
           );
+        }
+        if (content === undefined) {
+          throw new Error(`Solution content missing for ${sol.name}`);
         }
         await client.problemSaveSolution({
           problemId,
@@ -1540,22 +1700,84 @@ export async function pushProblemToPolygon(
   }
 
   // 7. Generator Script
-  if (requestedSections.has('script') && project.script && project.script.trim().length > 0) {
-    await runStep('script', 'problem.saveScript', testset, async () => {
-      await client.problemSaveScript({
-        problemId,
-        testset,
-        source: project.script,
-        pin,
+  if (requestedSections.has('script')) {
+    if (project.script && project.script.trim().length > 0) {
+      await runStep('script', 'problem.saveScript', testset, async () => {
+        await client.problemSaveScript({
+          problemId,
+          testset,
+          source: project.script,
+          pin,
+        });
       });
-    });
+    } else if (
+      project.script === '' &&
+      (options.clearEmptyScript || Boolean(options.sections?.includes('script')))
+    ) {
+      await runStep('script', 'problem.clearScript', testset, async () => {
+        await client.problemClearScript({
+          problemId,
+          testset,
+          pin,
+        });
+      });
+    }
   }
 
-  // 8. Tests
+  // 8. Tests (manual tests via saveTest; generated tests skipped for saveTest, groups assigned via setTestGroup)
   if (requestedSections.has('tests')) {
+    const saveTest = async (test: WorkspaceTestEntry, testTestset: string, manual: boolean): Promise<void> => {
+      await runStep('tests', 'problem.saveTest', `${testTestset}#${test.index}`, async () => {
+        padTestIndex(test.index);
+        await client.problemSaveTest({
+          problemId,
+          testset: testTestset,
+          testIndex: test.index,
+          ...(manual ? { testInput: test.input } : {}),
+          testGroup: manual && project.groupsEnabled ? test.group : undefined,
+          testPoints: project.pointsEnabled ? test.points : undefined,
+          testDescription: test.description,
+          testUseInStatements: test.useInStatements,
+          testInputForStatements: test.inputForStatement,
+          testOutputForStatements: test.outputForStatement ?? (test.useInStatements ? test.answer : undefined),
+          testInteractionLogForStatements: test.interactionLogForStatement,
+          verifyInputOutputForStatements: test.verifyInputOutputForStatements,
+          pin,
+        });
+      });
+    };
+    const generatedGroups = new Map<string, { testset: string; group: string; indices: number[] }>();
     for (const test of project.tests ?? []) {
       const testTestset = test.testset || testset;
-      if (test.manual && test.input === undefined) {
+      if (!test.manual) {
+        if (
+          test.points !== undefined || test.description !== undefined ||
+          test.useInStatements !== undefined || test.inputForStatement !== undefined ||
+          test.outputForStatement !== undefined || test.interactionLogForStatement !== undefined ||
+          test.verifyInputOutputForStatements !== undefined
+        ) {
+          await saveTest(test, testTestset, false);
+        }
+        if (project.groupsEnabled && test.group) {
+          const mapKey = `${testTestset}\0${test.group}`;
+          let bucket = generatedGroups.get(mapKey);
+          if (!bucket) {
+            bucket = { testset: testTestset, group: test.group, indices: [] };
+            generatedGroups.set(mapKey, bucket);
+          }
+          bucket.indices.push(test.index);
+        } else {
+          steps.push({
+            section: 'tests',
+            action: 'problem.saveTest',
+            target: `${testTestset}#${test.index}`,
+            status: 'skipped',
+            message: 'Generated test is managed by script',
+          });
+        }
+        continue;
+      }
+      if (test.input === undefined) {
         steps.push({
           section: 'tests',
           action: 'problem.saveTest',
@@ -1565,23 +1787,23 @@ export async function pushProblemToPolygon(
         });
         continue;
       }
-      await runStep('tests', 'problem.saveTest', `${testTestset}#${test.index}`, async () => {
-        await client.problemSaveTest({
-          problemId,
-          testset: testTestset,
-          testIndex: test.index,
-          testInput: test.manual ? test.input : undefined,
-          testGroup: project.groupsEnabled ? test.group : undefined,
-          testPoints: project.pointsEnabled ? test.points : undefined,
-          testDescription: test.description,
-          testUseInStatements: test.useInStatements,
-          testInputForStatements: test.inputForStatement,
-          testOutputForStatements: test.outputForStatement,
-          testInteractionLogForStatements: test.interactionLogForStatement,
-          verifyInputOutputForStatements: test.verifyInputOutputForStatements,
-          pin,
-        });
-      });
+      await saveTest(test, testTestset, true);
+    }
+    for (const bucket of generatedGroups.values()) {
+      await runStep(
+        'tests',
+        'problem.setTestGroup',
+        `${bucket.testset}/${bucket.group} (${bucket.indices.join(',')})`,
+        async () => {
+          await client.problemSetTestGroup({
+            problemId,
+            testset: bucket.testset,
+            testGroup: bucket.group,
+            testIndices: bucket.indices,
+            pin,
+          });
+        },
+      );
     }
   }
 
@@ -1608,7 +1830,7 @@ export async function pushProblemToPolygon(
     const diskResources = listResourcesInDir(workspaceDir);
     for (const res of diskResources) {
       await runStep('resources', 'problem.saveStatementResource', res.name, async () => {
-        const absPath = path.join(workspaceDir, 'resources', assertSafeFilename(res.name));
+        const absPath = resolveContainedPath(workspaceDir, `resources/${assertSafeFilename(res.name)}`);
         const bytes = fs.readFileSync(absPath);
         await client.problemSaveStatementResource({
           problemId,

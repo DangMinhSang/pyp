@@ -1,6 +1,6 @@
 {
   "name": "pyp-polygon",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "PYP — Push Your Problem: Complete multi-language SDK, CLI & Desktop IDE for the Codeforces Polygon API",
   "keywords": [
     "codeforces",
@@ -48,8 +48,9 @@
     "build:desktop": "npm run build -w @pyp/desktop",
     "bundle:cli": "node scripts/bundle-cli.mjs",
     "prepack": "npm run bundle:cli",
-    "prepare": "node scripts/prepare.mjs",
-    "test": "npm run test --workspaces --if-present",
+    "prepare": "node -e \"import('node:fs').then(f => { if (f.existsSync('scripts/prepare.mjs')) return import('./scripts/prepare.mjs'); })\"",
+    "test": "npm run test --workspaces --if-present && npm run test:scripts",
+    "test:scripts": "node --test scripts/tests/bundle-cli.test.mjs",
     "test:core": "npm run test -w @pyp/core",
     "test:i18n": "npm run test -w @pyp/i18n",
     "test:server": "npm run test -w @pyp/server",
@@ -72,12 +73,20 @@
     "cors": "^2.8.5",
     "express": "^4.21.2",
     "js-yaml": "^4.1.0",
-    "multer": "^1.4.5-lts.2"
+    "multer": "^2.0.2"
+  },
+  "overrides": {
+    "app-builder-lib": {
+      "tar": "^8.1.9"
+    },
+    "node-gyp": {
+      "tar": "^8.1.9"
+    }
   },
   "devDependencies": {
     "@types/node": "^22.10.0",
     "esbuild": "^0.25.0",
     "typescript": "^5.7.2",
-    "vitest": "^3.0.5"
+    "vitest": "^5.1.2"
   }
 }

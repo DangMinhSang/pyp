@@ -120,18 +120,18 @@ describe('@pyp/desktop AppUpdater helpers', () => {
     ).toBe('http://127.0.0.1:4567/Setup.exe');
   });
 
-  it('generates a safe rollback-capable Windows Portable .cmd self-replace script', () => {
+  it('generates a Unicode-safe rollback-capable Windows Portable PowerShell script', () => {
     const script = buildPortableUpdateScript({
       pid: 4242,
       targetExe: 'C:\\Apps\\PYP-Portable.exe',
       downloadedExe: 'C:\\Temp\\pyp-updates\\PYP-1.1.0-Portable.exe',
     });
-    expect(script).toContain('set "OLD_PID=4242"');
-    expect(script).toContain('tasklist /FI "PID eq %OLD_PID%"');
-    expect(script).toContain('move /y "%TARGET%" "%BACKUP%"');
-    expect(script).toContain('move /y "%NEW_EXE%" "%TARGET%"');
-    expect(script).toContain('start "" "%TARGET%"');
-    expect(script).toContain('del "%~f0"');
+    expect(script).toContain('$OldPid = 4242');
+    expect(script).toContain('Get-Process -Id $OldPid');
+    expect(script).toContain('[System.IO.File]::Replace($Staged, $Target, $Backup)');
+    expect(script).toContain('[System.IO.File]::Replace($Backup, $Target, [NullString]::Value)');
+    expect(script).toContain('Start-Process -FilePath $Target');
+    expect(script).toContain('Remove-Item -LiteralPath $ScriptPath');
   });
 });
 
@@ -139,6 +139,7 @@ describe('@pyp/desktop AppUpdater end-to-end with mock HTTP server', () => {
   it('checks release, streams download with progress callbacks, verifies size, and installs in NSIS / Portable / Dev modes', async () => {
     const downloadDir = await makeTempDir('pyp-updater-dl-');
     const payloadChunkA = Buffer.alloc(64 * 1024, 0x41);
+    payloadChunkA.write('MZ');
     const payloadChunkB = Buffer.alloc(64 * 1024, 0x42);
     const fullPayload = Buffer.concat([payloadChunkA, payloadChunkB]);
 
@@ -233,7 +234,7 @@ describe('@pyp/desktop AppUpdater end-to-end with mock HTTP server', () => {
     expect(spawnCalls[0]!.cmd).toBe(downloaded.downloadedPath);
     expect(onQuit).toHaveBeenCalledTimes(1);
 
-    // 2. Packaged Portable mode -> generates & launches .cmd self-replace script
+    // 2. Packaged Portable mode
     const portableSpawnCalls: Array<{ cmd: string; args: readonly string[] }> = [];
     const portableQuit = vi.fn();
     const portableUpdater = new AppUpdater({
@@ -260,11 +261,12 @@ describe('@pyp/desktop AppUpdater end-to-end with mock HTTP server', () => {
     const pInstall = await portableUpdater.installUpdate();
     expect(pInstall.ok).toBe(true);
     expect(portableSpawnCalls).toHaveLength(1);
-    expect(portableSpawnCalls[0]!.args[0]).toBe('/d');
-    expect(portableSpawnCalls[0]!.args[1]).toBe('/c');
-    const cmdScriptPath = portableSpawnCalls[0]!.args[2]!;
+    expect(portableSpawnCalls[0]!.args).toContain('Hidden');
+    const cmdScriptPath = portableSpawnCalls[0]!.args.at(-1)!;
+    expect(cmdScriptPath).toMatch(/\.ps1$/);
     const cmdContent = await fs.readFile(cmdScriptPath, 'utf8');
-    expect(cmdContent).toContain('OLD_PID=9999');
+    expect(cmdContent.charCodeAt(0)).toBe(0xfeff);
+    expect(cmdContent).toContain('$OldPid = 9999');
     expect(cmdContent).toContain('Current-PYP-Portable.exe');
     expect(portableQuit).toHaveBeenCalledTimes(1);
 

@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -85,7 +86,7 @@ function createEmptyConfig(): PypConfig {
   return {
     activeProfile: null,
     defaultLang: 'en',
-    profiles: {},
+    profiles: Object.create(null) as Record<string, PolygonProfile>,
   };
 }
 
@@ -105,56 +106,95 @@ export class ProfileStore {
   }
 
   load(): PypConfig {
-    if (!fs.existsSync(this.configPath)) {
-      return createEmptyConfig();
+    let raw: string;
+    try {
+      raw = fs.readFileSync(this.configPath, 'utf8');
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') return createEmptyConfig();
+      throw err;
     }
 
+    let parsed: Partial<PypConfig>;
     try {
-      const raw = fs.readFileSync(this.configPath, 'utf8');
-      const parsed = JSON.parse(raw) as Partial<PypConfig>;
-      const profiles: Record<string, PolygonProfile> = {};
-
-      if (parsed.profiles && typeof parsed.profiles === 'object') {
-        for (const [key, value] of Object.entries(parsed.profiles)) {
-          if (!value || typeof value !== 'object') continue;
-          const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : key;
-          if (typeof value.apiKey !== 'string' || typeof value.apiSecret !== 'string') {
-            continue;
+      const value = JSON.parse(raw) as unknown;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) {
+        throw new Error('Config root must be a JSON object');
+      }
+      parsed = value as Partial<PypConfig>;
+      if (parsed.profiles !== undefined) {
+        if (!parsed.profiles || typeof parsed.profiles !== 'object' || Array.isArray(parsed.profiles)) {
+          throw new Error('Config profiles must be a JSON object');
+        }
+        for (const [key, profile] of Object.entries(parsed.profiles)) {
+          if (
+            !profile || typeof profile !== 'object' || Array.isArray(profile) ||
+            typeof profile.apiKey !== 'string' || !profile.apiKey.trim() ||
+            typeof profile.apiSecret !== 'string' || !profile.apiSecret.trim() ||
+            (profile.name !== undefined && (typeof profile.name !== 'string' || !profile.name.trim() || profile.name.trim() !== key)) ||
+            (profile.apiUrl !== undefined && typeof profile.apiUrl !== 'string') ||
+            (profile.defaultLang !== undefined && typeof profile.defaultLang !== 'string') ||
+            (profile.pin !== undefined && typeof profile.pin !== 'string')
+          ) {
+            throw new Error(`Invalid credential profile "${key}"`);
           }
-          profiles[name] = {
-            name,
-            apiKey: value.apiKey,
-            apiSecret: value.apiSecret,
-            apiUrl: normalizeApiUrl(value.apiUrl),
-            defaultLang: typeof value.defaultLang === 'string' ? value.defaultLang : undefined,
-            pin: typeof value.pin === 'string' && value.pin.length > 0 ? value.pin : undefined,
-          };
         }
       }
-
-      const activeProfile =
-        typeof parsed.activeProfile === 'string' && profiles[parsed.activeProfile]
-          ? parsed.activeProfile
-          : null;
-
-      return {
-        activeProfile,
-        defaultLang:
-          typeof parsed.defaultLang === 'string' && parsed.defaultLang.trim()
-            ? parsed.defaultLang.trim()
-            : 'en',
-        workspaceDir:
-          typeof parsed.workspaceDir === 'string' && parsed.workspaceDir.trim()
-            ? parsed.workspaceDir.trim()
-            : undefined,
-        profiles,
-      };
-    } catch {
-      return createEmptyConfig();
+    } catch (err) {
+      const backupPath = `${this.configPath}.corrupt.${Date.now()}.${randomBytes(4).toString('hex')}`;
+      let backupMessage = 'backup could not be created; original file preserved';
+      try {
+        fs.writeFileSync(backupPath, raw, { encoding: 'utf8', mode: 0o600, flag: 'wx' });
+        backupMessage = `backed up to "${backupPath}"`;
+      } catch {
+      }
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(
+        `Corrupt PYP config at "${this.configPath}" (${backupMessage}): ${detail}`,
+        { cause: err },
+      );
     }
+
+    const profiles: Record<string, PolygonProfile> = Object.create(null) as Record<string, PolygonProfile>;
+
+    if (parsed.profiles && typeof parsed.profiles === 'object') {
+      for (const [key, value] of Object.entries(parsed.profiles)) {
+        if (!value || typeof value !== 'object') continue;
+        const name = typeof value.name === 'string' && value.name.trim() ? value.name.trim() : key;
+        if (typeof value.apiKey !== 'string' || typeof value.apiSecret !== 'string') {
+          continue;
+        }
+        profiles[name] = {
+          name,
+          apiKey: value.apiKey,
+          apiSecret: value.apiSecret,
+          apiUrl: normalizeApiUrl(value.apiUrl),
+          defaultLang: typeof value.defaultLang === 'string' ? value.defaultLang : undefined,
+          pin: typeof value.pin === 'string' && value.pin.length > 0 ? value.pin : undefined,
+        };
+      }
+    }
+
+    const activeProfile =
+      typeof parsed.activeProfile === 'string' && profiles[parsed.activeProfile]
+        ? parsed.activeProfile
+        : null;
+
+    return {
+      activeProfile,
+      defaultLang:
+        typeof parsed.defaultLang === 'string' && parsed.defaultLang.trim()
+          ? parsed.defaultLang.trim()
+          : 'en',
+      workspaceDir:
+        typeof parsed.workspaceDir === 'string' && parsed.workspaceDir.trim()
+          ? parsed.workspaceDir.trim()
+          : undefined,
+      profiles,
+    };
   }
 
   save(config: PypConfig): void {
+    this.load();
     const dir = path.dirname(this.configPath);
     fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
     try {
@@ -164,11 +204,28 @@ export class ProfileStore {
     }
 
     const payload = JSON.stringify(config, null, 2) + '\n';
-    fs.writeFileSync(this.configPath, payload, { encoding: 'utf8', mode: 0o600 });
+    const tmpPath = `${this.configPath}.tmp.${process.pid}.${Date.now()}.${randomBytes(4).toString('hex')}`;
+    let descriptor: number | undefined;
     try {
-      fs.chmodSync(this.configPath, 0o600);
-    } catch {
-      // Best-effort on Windows / restricted filesystems
+      descriptor = fs.openSync(tmpPath, 'wx', 0o600);
+      fs.writeFileSync(descriptor, payload, 'utf8');
+      fs.fsyncSync(descriptor);
+      fs.closeSync(descriptor);
+      descriptor = undefined;
+      fs.renameSync(tmpPath, this.configPath);
+      try {
+        fs.chmodSync(this.configPath, 0o600);
+      } catch {
+        // Best-effort on Windows / restricted filesystems
+      }
+    } catch (err) {
+      if (descriptor !== undefined) fs.closeSync(descriptor);
+      try {
+        fs.rmSync(tmpPath, { force: true });
+      } catch {
+        // Best-effort cleanup
+      }
+      throw err;
     }
   }
 

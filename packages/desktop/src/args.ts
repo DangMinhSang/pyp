@@ -7,9 +7,31 @@ export interface DesktopCliArgs {
   captureScreenshotsDir?: string;
 }
 
+const KNOWN_CLI_FLAGS = new Set([
+  '--dir',
+  '-d',
+  '--workspace',
+  '--dev-url',
+  '--capture-screenshots',
+  '--smoke-test',
+]);
+
+function isKnownCliFlag(token: string): boolean {
+  if (KNOWN_CLI_FLAGS.has(token)) {
+    return true;
+  }
+  return (
+    token.startsWith('--dir=') ||
+    token.startsWith('--workspace=') ||
+    token.startsWith('--dev-url=') ||
+    token.startsWith('--capture-screenshots=')
+  );
+}
+
 /**
  * Parses CLI arguments passed to the Electron Desktop App (supports both
- * `electron . --dir <path>` and packaged `PYP.exe --dir <path>`).
+ * `electron . --dir <path>` and packaged `PYP.exe --dir <path>`, including
+ * directory names starting with `-`).
  */
 export function parseCliArgs(
   argv: readonly string[],
@@ -29,7 +51,7 @@ export function parseCliArgs(
 
     if (arg === '--dir' || arg === '-d' || arg === '--workspace') {
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
+      if (next !== undefined && next.trim() && !isKnownCliFlag(next)) {
         workspaceDir = path.resolve(cwd, next);
         i++;
       }
@@ -41,7 +63,7 @@ export function parseCliArgs(
       if (value) workspaceDir = path.resolve(cwd, value);
     } else if (arg === '--dev-url') {
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
+      if (next !== undefined && next.trim() && !isKnownCliFlag(next)) {
         devUrl = next.trim();
         i++;
       }
@@ -50,7 +72,7 @@ export function parseCliArgs(
       if (value) devUrl = value;
     } else if (arg === '--capture-screenshots') {
       const next = argv[i + 1];
-      if (next && !next.startsWith('-')) {
+      if (next !== undefined && next.trim() && !isKnownCliFlag(next)) {
         captureScreenshotsDir = path.resolve(cwd, next);
         i++;
       }

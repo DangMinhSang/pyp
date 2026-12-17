@@ -20,18 +20,29 @@ const workspacePackages = [
   { name: '@pyp/i18n', srcDir: path.join(repoRoot, 'packages', 'i18n') },
 ];
 
-// Verify web UI bundle exists before packaging
-const webDistIndex = path.join(repoRoot, 'packages', 'web', 'dist', 'index.html');
-if (!fs.existsSync(webDistIndex)) {
-  throw new Error(
-    `Missing built UI bundle at ${webDistIndex}. Run "npm run build" at the repository root before packaging.`,
-  );
+// Verify all required compiled entrypoints exist before packaging
+const requiredEntrypoints = [
+  path.join(repoRoot, 'packages', 'web', 'dist', 'index.html'),
+  path.join(desktopDir, 'dist', 'main.js'),
+  path.join(desktopDir, 'dist', 'preload.cjs'),
+  path.join(repoRoot, 'packages', 'core', 'dist', 'index.js'),
+  path.join(repoRoot, 'packages', 'i18n', 'dist', 'index.js'),
+];
+for (const entryPath of requiredEntrypoints) {
+  if (!fs.existsSync(entryPath)) {
+    throw new Error(
+      `Missing compiled entrypoint at ${entryPath}. Run "npm run build" at the repository root before packaging.`,
+    );
+  }
 }
 
 fs.rmSync(stageRoot, { recursive: true, force: true });
 fs.mkdirSync(stageRoot, { recursive: true });
 
-const copiedDeps = new Set();
+// Track top-level staged package versions (name -> version) so nested version conflicts
+// are preserved inside `<parent>/node_modules/<dep>` instead of silently dropped.
+const stagedTopLevelVersions = new Map();
+const stagedList = [];
 
 function resolvePackageDir(pkgName, fromDir) {
   const candidates = [
@@ -47,57 +58,97 @@ function resolvePackageDir(pkgName, fromDir) {
   return null;
 }
 
-function copyRuntimeDependency(pkgName, fromDir) {
-  if (copiedDeps.has(pkgName)) return;
-  copiedDeps.add(pkgName);
+function readPackageJson(dir) {
+  const pkgJsonPath = path.join(dir, 'package.json');
+  if (!fs.existsSync(pkgJsonPath)) return {};
+  return JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
+}
 
+function copyPackageFiles(srcDir, destDir) {
+  fs.mkdirSync(path.dirname(destDir), { recursive: true });
+  const skipTopLevel = new Set(['.git', 'test', 'tests', 'node_modules']);
+  fs.cpSync(srcDir, destDir, {
+    recursive: true,
+    dereference: true,
+    filter: (src) => {
+      if (src === srcDir) return true;
+      const rel = path.relative(srcDir, src);
+      const firstSegment = rel.split(path.sep)[0];
+      // Only skip top-level .git / test / tests / node_modules, never nested runtime files
+      return !skipTopLevel.has(firstSegment);
+    },
+  });
+}
+
+function copyRuntimeDependency(pkgName, fromDir, targetNodeModulesRoot = stageRoot, activeChain = new Set()) {
   const resolvedDir = resolvePackageDir(pkgName, fromDir);
   if (!resolvedDir) {
     throw new Error(`Could not resolve runtime dependency "${pkgName}" from ${fromDir}`);
   }
 
-  const destDir = path.join(stageRoot, pkgName);
-  fs.mkdirSync(path.dirname(destDir), { recursive: true });
-  fs.cpSync(resolvedDir, destDir, {
-    recursive: true,
-    dereference: true,
-    filter: (src) => {
-      const base = path.basename(src);
-      return base !== '.git' && base !== 'test' && base !== 'tests' && base !== 'node_modules';
-    },
-  });
+  const pkgJson = readPackageJson(resolvedDir);
+  const version = String(pkgJson.version ?? '0.0.0');
+  const visitKey = `${pkgName}@${version}`;
+  if (activeChain.has(visitKey)) {
+    return;
+  }
 
-  const pkgJsonPath = path.join(resolvedDir, 'package.json');
-  if (fs.existsSync(pkgJsonPath)) {
-    const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
-    for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
-      copyRuntimeDependency(depName, resolvedDir);
+  let destDir;
+  if (targetNodeModulesRoot === stageRoot) {
+    const existingVersion = stagedTopLevelVersions.get(pkgName);
+    if (existingVersion === version) {
+      return;
     }
+    if (existingVersion !== undefined) {
+      // Version conflict with an already-staged top-level package; stage nested under parent
+      destDir = path.join(stageRoot, path.relative(stageRoot, fromDir), 'node_modules', pkgName);
+    } else {
+      stagedTopLevelVersions.set(pkgName, version);
+      destDir = path.join(stageRoot, pkgName);
+    }
+  } else {
+    destDir = path.join(targetNodeModulesRoot, pkgName);
+  }
+
+  copyPackageFiles(resolvedDir, destDir);
+  stagedList.push(`${pkgName}@${version}`);
+
+  const nextChain = new Set(activeChain);
+  nextChain.add(visitKey);
+
+  for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
+    const nestedDir = path.join(resolvedDir, 'node_modules', depName);
+    if (fs.existsSync(nestedDir)) {
+      const nestedPkg = readPackageJson(fs.realpathSync(nestedDir));
+      const nestedVersion = String(nestedPkg.version ?? '0.0.0');
+      const topVersion = stagedTopLevelVersions.get(depName);
+      if (topVersion !== undefined && topVersion !== nestedVersion) {
+        copyRuntimeDependency(depName, resolvedDir, path.join(destDir, 'node_modules'), nextChain);
+        continue;
+      }
+    }
+    copyRuntimeDependency(depName, resolvedDir, stageRoot, nextChain);
   }
 }
 
 for (const ws of workspacePackages) {
   const pkgJsonPath = path.join(ws.srcDir, 'package.json');
   const distDir = path.join(ws.srcDir, 'dist');
-  if (!fs.existsSync(distDir)) {
-    throw new Error(
-      `Missing compiled dist/ for ${ws.name} at ${distDir}. Run "npm run build" first.`,
-    );
-  }
+  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
 
   const destDir = path.join(stageRoot, ws.name);
   fs.mkdirSync(destDir, { recursive: true });
   fs.copyFileSync(pkgJsonPath, path.join(destDir, 'package.json'));
   fs.cpSync(distDir, path.join(destDir, 'dist'), { recursive: true, dereference: true });
-  copiedDeps.add(ws.name);
+  stagedTopLevelVersions.set(ws.name, String(pkgJson.version ?? '0.0.0'));
+  stagedList.push(`${ws.name}@${pkgJson.version ?? '0.0.0'}`);
 
-  const pkgJson = JSON.parse(fs.readFileSync(pkgJsonPath, 'utf8'));
   for (const depName of Object.keys(pkgJson.dependencies ?? {})) {
-    copyRuntimeDependency(depName, ws.srcDir);
+    copyRuntimeDependency(depName, ws.srcDir, stageRoot);
   }
 }
 
 console.log(
-  `[stage-bundle] Staged ${copiedDeps.size} runtime packages into ${stageRoot}:`,
-  Array.from(copiedDeps).sort().join(', '),
+  `[stage-bundle] Staged ${stagedList.length} runtime packages into ${stageRoot}:`,
+  stagedList.sort().join(', '),
 );

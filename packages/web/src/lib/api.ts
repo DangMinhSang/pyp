@@ -1,3 +1,5 @@
+import pkg from '../../package.json';
+import type { McpAuditHistory } from './mcpHistory';
 import type {
   AppUpdateState,
   HealthResponse,
@@ -8,7 +10,14 @@ import type {
   ProfileSummary,
   PushStepResult,
   WorkspaceResponse,
+  WorkspaceInitOptions,
+  WorkspacePushPayload,
+  WorkspacePublishPayload,
+  WorkspacePublishResult,
 } from '../types/polygon';
+
+export const APP_FALLBACK_VERSION: string =
+  typeof pkg?.version === 'string' && pkg.version ? pkg.version : '1.2.0';
 
 export interface PypDesktopApi {
   readonly isDesktop: true;
@@ -58,15 +67,8 @@ export interface PypDesktopApi {
       suggestedName?: string;
     }
   ): Promise<{ ok: boolean; savedPath?: string; canceled?: boolean; error?: string }>;
-  getWorkspace(dir?: string): Promise<WorkspaceResponse>;
-  initWorkspace(opts: {
-    dir?: string;
-    name?: string;
-    languages?: string[];
-    timeLimit?: number;
-    memoryLimit?: number;
-    interactive?: boolean;
-  }): Promise<{ ok: boolean; exists: boolean; dir: string; project: ProblemWorkspace }>;
+  getWorkspace(dir?: string, view?: 'mcp-history'): Promise<WorkspaceResponse>;
+  initWorkspace(opts: WorkspaceInitOptions): Promise<{ ok: boolean; exists: boolean; dir: string; project: ProblemWorkspace }>;
   saveWorkspace(payload: {
     dir?: string;
     project: ProblemWorkspace;
@@ -93,6 +95,7 @@ export interface PypDesktopApi {
     commitMessage?: string;
     minorChanges?: boolean;
   }): Promise<{ ok: boolean; steps: PushStepResult[] }>;
+  publishWorkspace?(payload: WorkspacePublishPayload): Promise<WorkspacePublishResult>;
   pickFolder(defaultPath?: string): Promise<string | null>;
   pickFile(options?: {
     title?: string;
@@ -137,6 +140,34 @@ export function getDesktopBridge(): PypDesktopApi | null {
 
 export function isDesktopMode(): boolean {
   return getDesktopBridge() !== null;
+}
+
+/**
+ * Reads optional per-session CSRF/auth token injected by `@pyp/server` into `<meta name="pyp-token">`.
+ */
+function getServerAuthToken(): string | null {
+  if (typeof document === 'undefined' || !document.querySelector) return null;
+  const meta = document.querySelector('meta[name="pyp-token"]');
+  const token = meta?.getAttribute('content')?.trim();
+  return token || null;
+}
+
+function buildAuthHeaders(): Record<string, string> {
+  const token = getServerAuthToken();
+  return token ? { 'X-PYP-Token': token } : {};
+}
+
+export async function withAbortSignal<T>(request: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return request;
+  if (signal.aborted) {
+    void request.catch(() => {});
+    throw new DOMException('Request canceled', 'AbortError');
+  }
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(new DOMException('Request canceled', 'AbortError'));
+    signal.addEventListener('abort', abort, { once: true });
+    request.then(resolve, reject).finally(() => signal.removeEventListener('abort', abort));
+  });
 }
 
 export class ApiError extends Error {
@@ -184,10 +215,26 @@ function cleanParamsMap(params: Record<string, unknown>): Record<string, unknown
   return clean;
 }
 
+function parseFilenameFromContentDisposition(header: string | null): string | undefined {
+  if (!header) return undefined;
+  const utf8Match = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(header);
+  if (utf8Match?.[1]) {
+    try {
+      return decodeURIComponent(utf8Match[1].trim());
+    } catch {
+      return utf8Match[1].trim();
+    }
+  }
+  const simpleMatch = /filename\s*=\s*"?([^";]+)"?/i.exec(header);
+  return simpleMatch?.[1]?.trim();
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
+    credentials: 'same-origin',
     ...init,
     headers: {
+      ...buildAuthHeaders(),
       ...(init?.body instanceof FormData ? {} : { 'Content-Type': 'application/json' }),
       ...(init?.headers ?? {}),
     },
@@ -276,9 +323,12 @@ export const api = {
     });
   },
 
-  async testProfile(
-    payload: { name?: string } | { apiKey: string; apiSecret: string; apiUrl?: string }
-  ): Promise<{ ok: boolean; problemCount?: number; error?: string }> {
+  async testProfile(payload: {
+    name?: string;
+    apiKey?: string;
+    apiSecret?: string;
+    apiUrl?: string;
+  }): Promise<{ ok: boolean; problemCount?: number; error?: string }> {
     const desktop = getDesktopBridge();
     if (desktop) {
       return desktop.testProfile(payload);
@@ -315,11 +365,16 @@ export const api = {
   async callPolygon<T = unknown>(
     method: string,
     params: Record<string, unknown> = {},
-    profile?: string
+    profile?: string,
+    options?: { signal?: AbortSignal }
   ): Promise<T> {
-    const resp = await this.callPolygonRaw(method, params, profile);
+    const resp = await this.callPolygonRaw(method, params, profile, options);
     if (resp.status === 'FAILED') {
-      throw new ApiError(resp.comment || resp.error || `Polygon ${method} failed`, 400, resp.comment);
+      throw new ApiError(
+        resp.comment || resp.error || `Polygon ${method} failed`,
+        400,
+        resp.comment
+      );
     }
     return resp.result as T;
   },
@@ -327,17 +382,19 @@ export const api = {
   async callPolygonRaw(
     method: string,
     params: Record<string, unknown> = {},
-    profile?: string
+    profile?: string,
+    options?: { signal?: AbortSignal }
   ): Promise<PolygonCallResponse<unknown>> {
     const cleanParams = cleanParamsMap(params);
     const desktop = getDesktopBridge();
     if (desktop) {
-      return desktop.callPolygon(method, { profile, params: cleanParams });
+      return withAbortSignal(desktop.callPolygon(method, { profile, params: cleanParams }), options?.signal);
     }
     return requestJson<PolygonCallResponse<unknown>>(
       `/api/polygon/call/${encodeURIComponent(method)}`,
       {
         method: 'POST',
+        signal: options?.signal,
         body: JSON.stringify({ profile, params: cleanParams }),
       }
     );
@@ -367,7 +424,11 @@ export const api = {
         mimeType: options.file.type || 'application/octet-stream',
       });
       if (resp.status === 'FAILED') {
-        throw new ApiError(resp.comment || resp.error || `Upload to ${method} failed`, 400, resp.comment);
+        throw new ApiError(
+          resp.comment || resp.error || `Upload to ${method} failed`,
+          400,
+          resp.comment
+        );
       }
       return resp.result as T;
     }
@@ -378,6 +439,7 @@ export const api = {
       fd.append('profile', options.profile);
     }
     for (const [k, v] of Object.entries(cleanParams)) {
+      if (k === fileField) continue;
       fd.append(k, String(v));
     }
     const resp = await requestJson<PolygonCallResponse<T>>(
@@ -388,7 +450,11 @@ export const api = {
       }
     );
     if (resp.status === 'FAILED') {
-      throw new ApiError(resp.comment || resp.error || `Upload to ${method} failed`, 400, resp.comment);
+      throw new ApiError(
+        resp.comment || resp.error || `Upload to ${method} failed`,
+        400,
+        resp.comment
+      );
     }
     return resp.result as T;
   },
@@ -414,7 +480,7 @@ export const api = {
       return res;
     }
 
-    // Browser HTTP fallback
+    // Browser HTTP fallback: fetch and validate status BEFORE saving Blob so API errors surface cleanly
     const qs = new URLSearchParams();
     for (const [k, v] of Object.entries(clean)) {
       qs.set(k, String(v));
@@ -423,33 +489,74 @@ export const api = {
     if (suggestedName) qs.set('filename', suggestedName);
 
     const url = `/api/polygon/download/${encodeURIComponent(method)}?${qs.toString()}`;
-    const a = document.createElement('a');
-    a.href = url;
-    if (suggestedName) a.download = suggestedName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    return { ok: true };
+    const res = await fetch(url, {
+      method: 'GET',
+      headers: buildAuthHeaders(),
+    });
+
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      let message = errText || `HTTP ${res.status}`;
+      let comment: string | undefined;
+      try {
+        const parsed = JSON.parse(errText) as {
+          comment?: string;
+          error?: string;
+          message?: string;
+        };
+        message = parsed.comment || parsed.error || parsed.message || message;
+        comment = parsed.comment;
+      } catch {
+        // non-JSON error body
+      }
+      throw new ApiError(message, res.status, comment);
+    }
+
+    const blob = await res.blob();
+    const fileName =
+      suggestedName ||
+      parseFilenameFromContentDisposition(res.headers.get('content-disposition')) ||
+      `${method.replace(/\./g, '_')}.bin`;
+
+    const blobUrl = URL.createObjectURL(blob);
+    try {
+      const a = document.createElement('a');
+      a.href = blobUrl;
+      a.download = fileName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+    }
+    return { ok: true, savedPath: fileName };
   },
 
   // Local Problem Workspace
-  async getWorkspace(dir?: string): Promise<WorkspaceResponse> {
+  async getWorkspace(dir?: string, options?: { signal?: AbortSignal }): Promise<WorkspaceResponse> {
     const desktop = getDesktopBridge();
     if (desktop) {
-      return desktop.getWorkspace(dir);
+      return withAbortSignal(desktop.getWorkspace(dir), options?.signal);
     }
     const qs = dir ? `?dir=${encodeURIComponent(dir)}` : '';
-    return requestJson<WorkspaceResponse>(`/api/workspace${qs}`);
+    return requestJson<WorkspaceResponse>(`/api/workspace${qs}`, { signal: options?.signal });
   },
 
-  async initWorkspace(payload: {
-    dir?: string;
-    name?: string;
-    languages?: string[];
-    timeLimit?: number;
-    memoryLimit?: number;
-    interactive?: boolean;
-  }): Promise<{ ok: boolean; exists: boolean; dir: string; project: ProblemWorkspace }> {
+  async getMcpHistory(dir: string, options?: { signal?: AbortSignal }): Promise<McpAuditHistory | null> {
+    const signal = options?.signal;
+    signal?.throwIfAborted();
+    const desktop = getDesktopBridge();
+    const query = new URLSearchParams({ dir, view: 'mcp-history' });
+    const response = desktop
+      ? await withAbortSignal(desktop.getWorkspace(dir, 'mcp-history'), signal)
+      : await requestJson<WorkspaceResponse>(`/api/workspace?${query}`, { signal });
+    if (!response.exists) return null;
+    if (!response.mcpHistory) throw new ApiError('Workspace history is unavailable.');
+    return response.mcpHistory;
+  },
+
+  async initWorkspace(payload: WorkspaceInitOptions): Promise<{ ok: boolean; exists: boolean; dir: string; project: ProblemWorkspace }> {
+    payload = { ...payload, checker: payload.checker ?? 'tokens', includeLibraries: payload.includeLibraries ?? true };
     const desktop = getDesktopBridge();
     if (desktop) {
       return desktop.initWorkspace(payload);
@@ -516,16 +623,7 @@ export const api = {
     });
   },
 
-  async pushWorkspace(payload: {
-    problemId: number;
-    dir?: string;
-    profile?: string;
-    sections?: string[];
-    languages?: string[];
-    commit?: boolean;
-    commitMessage?: string;
-    minorChanges?: boolean;
-  }): Promise<{ ok: boolean; steps: PushStepResult[] }> {
+  async pushWorkspace(payload: WorkspacePushPayload): Promise<{ ok: boolean; steps: PushStepResult[] }> {
     const desktop = getDesktopBridge();
     if (desktop) {
       return desktop.pushWorkspace(payload);
@@ -533,6 +631,19 @@ export const api = {
     return requestJson('/api/workspace/push', {
       method: 'POST',
       body: JSON.stringify(payload),
+    });
+  },
+
+  async publishWorkspace(payload: WorkspacePublishPayload, options?: { signal?: AbortSignal }): Promise<WorkspacePublishResult> {
+    options?.signal?.throwIfAborted();
+    const desktop = getDesktopBridge();
+    if (desktop?.publishWorkspace) {
+      return withAbortSignal(desktop.publishWorkspace(payload), options?.signal);
+    }
+    return requestJson('/api/workspace/publish', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal: options?.signal,
     });
   },
 
@@ -574,7 +685,7 @@ export const api = {
     if (desktop?.getUpdateState) {
       return desktop.getUpdateState();
     }
-    return { status: 'idle', currentVersion: '1.1.0' };
+    return { status: 'idle', currentVersion: APP_FALLBACK_VERSION };
   },
 
   async checkForUpdates(): Promise<AppUpdateState> {
@@ -584,10 +695,10 @@ export const api = {
     }
     return {
       status: 'up-to-date',
-      currentVersion: '1.1.0',
-      latestVersion: '1.1.0',
+      currentVersion: APP_FALLBACK_VERSION,
+      latestVersion: APP_FALLBACK_VERSION,
       releaseUrl: 'https://github.com/DangMinhSang/pyp/releases/latest',
-      checkedAt: Date.now(),
+      checkedAt: new Date().toISOString(),
     };
   },
 
@@ -598,7 +709,7 @@ export const api = {
     }
     return {
       status: 'error',
-      currentVersion: '1.1.0',
+      currentVersion: APP_FALLBACK_VERSION,
       error: 'In-app update download requires the Desktop App.',
     };
   },
@@ -628,10 +739,10 @@ export const api = {
     problemId: number;
     profile?: string;
     concurrency?: number;
-  }): Promise<Record<string, unknown> | null> {
+  }, options?: { signal?: AbortSignal }): Promise<Record<string, unknown> | null> {
     const desktop = getDesktopBridge();
     if (desktop?.prefetchProblem) {
-      return desktop.prefetchProblem(payload);
+      return withAbortSignal(desktop.prefetchProblem(payload), options?.signal);
     }
     return null;
   },
@@ -666,13 +777,16 @@ export const api = {
     for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
     const blob = new Blob([bytes], { type: options.mimeType || 'application/octet-stream' });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = options.defaultName;
-    document.body.appendChild(a);
-    a.click();
-    document.body.removeChild(a);
-    URL.revokeObjectURL(url);
+    try {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = options.defaultName;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+    } finally {
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
     return { savedPath: options.defaultName, canceled: false };
   },
 };

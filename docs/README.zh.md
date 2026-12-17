@@ -21,6 +21,8 @@
 
 ---
 
+**新的出题流程仅在当前源码中可用**，尚未包含在已发布的 npm 包或 `.exe` 中。参阅[出题指南（英文）](AUTHORING.md)。
+
 **PYP (Push Your Problem)** 是一套面向 **Codeforces Polygon API** 的全功能 **原生桌面端出题工作室（`.exe`）**、**多语言 CLI 工具（`pyp`）** 与 **TypeScript SDK**——专为算法竞赛出题人打造，支持在本地编写多语言题面（简体中文、English、Tiếng Việt、日本語、Русский 及 24+ 种 Polygon 题面语言）并与 Polygon 无缝双向同步。
 
 <a id="features"></a>
@@ -33,7 +35,7 @@
 | **精确 SHA-512 签名（`apiSig`）** | 严格实现 Polygon 官方 `<6位随机串><sha512(rand/method?sorted_params#secret)>` 签名规范，全程保障 UTF-8 字符完整性（中文、越南语、日语、俄语等）、重复参数（`testIndex`）、空字符串保留以及 `multipart/form-data` 二进制上传。 |
 | **原生多语言支持** | 应用界面与 CLI 内置 **5 种语言**（`vi`、`en`、`zh`、`ja`、`ru`），**451 个翻译键** 100% 严格对齐；内置 **24+ 种 Polygon 题面语言**模板与实时 KaTeX/Polygon-TeX 预览（含阿拉伯语、波斯语、希伯来语 RTL 支持）。 |
 | **原生 Electron 桌面 IDE（`.exe`）** | 独立 Windows 桌面应用，无需浏览器：配备 **Midnight Slate 深色与浅色主题**（同步原生标题栏）、系统原生菜单、文件夹/文件/另存为对话框，并通过 IPC 直连 `@pyp/core`。 |
-| **极致流畅的预加载缓存与性能** | 采用 **单 IPC 滑动窗口并发（`concurrency = 8`）** 批量预加载题目缓存（支持`全部预加载`与单题预加载）搭配双环加载动效；结合 `useDeferredValue` 延迟 KaTeX 渲染与多语言 **LRU 缓存**，输入零卡顿、切换标签页瞬间响应（`0ms`）。 |
+| **预加载与缓存** | 支持单题或批量预加载，并通过延迟渲染 KaTeX 和按语言缓存来降低输入与切换标签页的开销。 |
 | **完整样例输入与输出预览** | Codeforces 风格实时题面预览自动拉取并缓存样例输入与标准输出（`problem.testInput` / `problem.testAnswer`），本地工作区同时在 `tests/01.ans` 中持久化样例答案。 |
 | **内置应用内自动更新** | 在桌面应用内直接检测 **GitHub Releases** 新版本，支持实时进度流式下载，并在 **NSIS 安装版** 与 **Portable 便携版 `.exe`** 下均可自动完成升级。 |
 | **高效命令行工具（`pyp`）** | 支持本地建题、拉取/推送同步、脚本化 CI 流水线（`--json` 输出）以及直接调用任意 Polygon API 接口。 |
@@ -81,14 +83,15 @@ pyp api methods
 1. 启动 **PYP — Push Your Problem**（或在终端中执行 `pyp ui` / `pyp app`）。
 2. 进入 **设置 (Settings)** -> **添加配置**，填写在 [Polygon Settings -> API Keys](https://polygon.codeforces.com/settings) 生成的 **API Key** 与 **API Secret**，点击 **测试连接**。
 3. 在顶部或菜单中选择界面语言（**简体中文**、English、Tiếng Việt、日本語、Русский）及深浅色主题。
-4. 在题目列表中可点击 **全部预加载 (Prefetch All)** 实现秒切标签页，或打开 **本地工作区** 进行多语言题面编写、实时 KaTeX 预览并一键推送到 Polygon。
+4. 打开 **本地题目工作区**，选择空目录和检查器。保留库选项，即可离线使用 `testlib.h` 和标准检查器。修改并测试 A+B 模板后再发布；仅在确实要在 Polygon 上新建题目时确认创建。
+5. 打开 Polygon 题目的 **基本信息**，在共享面板输入用户名并选择 **READ** 或 **READ / WRITE**。权限变更立即生效，无需提交；不能在此修改 `OWNER` 或 `@group` 条目。
 
 ### 命令行（CLI）
 
 #### 1. 配置 Polygon API 凭据
 
 ```bash
-pyp auth add default --key <API_KEY> --secret <API_SECRET>
+pyp auth add default --key YOUR_API_KEY
 pyp auth test
 ```
 
@@ -101,18 +104,21 @@ export POLYGON_API_URL="https://polygon.codeforces.com/api"  # 可选
 export POLYGON_PIN="1234"                                     # 可选
 ```
 
-#### 2. 初始化、拉取与推送多语言题目
+#### 2. 初始化并发布多语言题目
 
 ```bash
-# 初始化包含中文、英文、越南语题面的本地题目工作区
-pyp init ./my-problem --name "A + B 问题" --langs zh,en,vi
+# 查看检查器预设并初始化本地工作区
+pyp init --list-checkers
+pyp init ./my-problem --name my-problem --langs zh,en,vi --checker tokens
 
-# 从 Polygon 拉取已有题目到本地（自动拉取样例输入与答案）
-pyp pull 123456 ./my-problem
+# 编辑并测试后，在 Polygon 上实际创建题目并上传内容
+pyp publish ./my-problem --create
 
-# 将本地修改推送回 Polygon 并自动提交
-pyp push 123456 ./my-problem --langs zh,en,vi --commit --message "更新题面与测试数据"
+# 使用已保存的题目 ID 重试或更新
+pyp publish ./my-problem
 ```
+
+新题目的 ID 会在上传前保存。若部分上传失败，请保留该 ID，重试时不加 `--create`。已有题目仍可使用 `pyp pull <id> [dir]` 和 `pyp push <id> [dir]`。
 
 #### 3. 切换 CLI 语言
 
@@ -134,6 +140,7 @@ pyp config lang zh   # vi | en | zh | ja | ru
 | `pyp config` | 查看或设置 CLI 与 UI 默认语言（`lang`、`show`） | `pyp config lang zh` |
 | `pyp init [dir]` | 初始化本地多语言 Polygon 题目工作区 | `pyp init ./prob-a --langs zh,en` |
 | `pyp pull <id> [dir]` | 从 Polygon 拉取题目到本地工作区 | `pyp pull 123456 ./prob-a` |
+| `pyp publish [dir]` | 按已保存的 ID 发布；没有 ID 时用 `--create` 指定新建题目 | `pyp publish ./prob-a --create` |
 | `pyp push <id> [dir]` | 将本地工作区推送至 Polygon（支持 `--sections`、`--langs`、`--commit`） | `pyp push 123456 ./prob-a --commit` |
 | `pyp ui` / `pyp app` | 启动 PYP 原生桌面应用（添加 `--web` 可启动本地 Web 服务） | `pyp ui --dir ./prob-a` |
 | `pyp problems` / `pyp contest` | 列出题目或查看比赛中的题目列表 | `pyp problems list` / `pyp contest problems 54321` |
@@ -231,8 +238,6 @@ flowchart TB
 | [`@pyp/web`](../packages/web) | 基于 React + Vite + TypeScript + Tailwind CSS + KaTeX 的出题工作室界面（双模式 Electron IPC + HTTP 适配） |
 | [`@pyp/desktop`](../packages/desktop) | 原生 Electron 桌面端应用，支持原生菜单、文件/文件夹对话框、应用内自动更新与 Windows `.exe` 打包 |
 
-> 整个 Monorepo 在全部子包中通过 **86/86 自动化单元测试**（`vitest`）。
-
 ---
 
 <a id="development"></a>
@@ -248,7 +253,7 @@ npm install
 # 按依赖顺序构建全部 6 个子包
 npm run build
 
-# 运行全部 86 项单元测试
+# 运行所有工作区的测试
 npm test
 
 # 在本地启动 Electron 原生桌面应用

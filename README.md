@@ -35,6 +35,8 @@
 
 ## Overview
 
+**Authoring workflow:** see [Create, test, and publish a problem](docs/AUTHORING.md) for checker presets, bundled offline testlib assets, one-command publishing, and READ / READ-WRITE sharing.
+
 **PYP (Push Your Problem)** streamlines competitive programming problem setting for Codeforces, ICPC, and IOI contests. Author multi-language statements locally with live KaTeX preview, manage generators, checkers, validators, interactors, solutions, tests, and packages, and synchronize seamlessly with **Codeforces Polygon** through either a standalone **Windows Desktop IDE** or an ergonomic **CLI**.
 
 ---
@@ -45,8 +47,8 @@
 | --- | --- |
 | **100% Polygon API Coverage** | Implements all **80 / 80** official methods from [`Codeforces/polygon-misc/API.md`](https://github.com/Codeforces/polygon-misc/blob/master/API.md) across 16 categories: Problems & Contests, Access Control, Info & Metadata (`runTwice`, `interactiveSecondRun`, `skipDuplicatedTestsValidation`), Working Copy VCS, Statements & Rendering, Binary Statement Resources, Judge (Checker / Validator / Interactor + Validator & Checker Tests), Files & IOI Graders (`ResourceAdvancedProperties`), Solutions & Extra Tags, Generator Scripts, Tests & Previews, Test Groups & Scoring, Publishable Materials, Packages (Build + ZIP Download), Invocations & Cautions, Issues, Stresses, plus a generic `callRaw()` escape hatch. |
 | **Exact SHA-512 Request Signing** | Cryptographically accurate `<6-char rand><sha512(rand/method?sorted_params#secret)>` signing with full multi-byte UTF-8 fidelity (Vietnamese, Chinese, Japanese, Russian), repeated parameters (`testIndex`), explicit empty-string preservation, and raw binary `multipart/form-data` uploads. |
-| **Native Electron Desktop IDE** | Standalone Windows desktop application (Electron + React + Tailwind CSS + KaTeX) with crisp **Midnight Slate Dark** and **High-Contrast Light** themes, native OS menus, folder/file/Save-As dialogs, and direct Node IPC to `@pyp/core` (zero browser or localhost required). |
-| **High-Speed Prefetch & Deferred Preview** | Single-IPC **sliding-window concurrency=8** prefetcher with warm HTTP Keep-Alive `PolygonClient` pooling, atomic cache commits, dual-ring progress spinners, **fetch-first / compile-after** asynchronous KaTeX rendering, 150ms typing debounce, and a **32-entry LRU cache** for instant 0ms language switching. |
+| **Native Electron Desktop IDE** | Standalone Windows desktop application (Electron + React + Tailwind CSS + KaTeX) with crisp **Graphite Dark** and **Paper Light** themes, native OS menus, folder/file/Save-As dialogs, and direct Node IPC to `@pyp/core` (zero browser or localhost required). |
+| **High-Speed Prefetch & Deferred Preview** | Single-IPC **sliding-window concurrency=8** prefetcher with warm HTTP Keep-Alive `PolygonClient` pooling, atomic cache commits, dual-ring progress spinners, **fetch-first / compile-after** asynchronous KaTeX rendering, 150ms typing debounce, and a **32-entry LRU cache** to reuse previews when switching languages. |
 | **Complete Sample I/O Preview** | Automatically resolves and caches both sample inputs and expected outputs (`problem.testInput` & `problem.testAnswer`, respecting `inputForStatement` / `outputForStatement` overrides) and persists local sample answers in `tests/*.ans`. |
 | **In-App Auto-Updater** | Checks GitHub Releases directly from inside the Desktop App, streams updates over HTTPS with live transfer speed/progress, and automatically updates in both **NSIS Installer** and **Portable `.exe`** (rollback-safe self-replace) modes. |
 | **Multi-Language First** | Complete UI & CLI localization in **5 languages** (`vi`, `en`, `zh`, `ja`, `ru` — **451** synchronized translation keys) plus native authoring & localized Codeforces-style preview for **24+ Polygon statement languages** (including RTL support). |
@@ -60,8 +62,8 @@
 
 Download the latest release (`v1.1.0`) from [**GitHub Releases**](https://github.com/DangMinhSang/pyp/releases):
 
-- **NSIS Installer:** `PYP-Push-Your-Problem-1.1.0-x64-Setup.exe`
-- **Portable Executable:** `PYP-Push-Your-Problem-1.1.0-x64-Portable.exe`
+- **NSIS Installer:** `PYP-Push-Your-Problem-1.2.0-x64-Setup.exe`
+- **Portable Executable:** `PYP-Push-Your-Problem-1.2.0-x64-Portable.exe`
 
 Both editions include the built-in **In-App Auto-Updater** (`Help -> Check for Updates` or Settings).
 
@@ -74,7 +76,7 @@ npm install -g pyp-polygon
 ### Option 3 — Install Directly from GitHub
 
 ```bash
-npm install -g github:DangMinhSang/pyp#v1.1.0
+npm install -g https://github.com/DangMinhSang/pyp/releases/download/v1.2.0/pyp-polygon-1.2.0.tgz
 ```
 
 Verify your installation:
@@ -94,7 +96,24 @@ pyp api methods
 1. Launch **PYP — Push Your Problem** (Setup or Portable `.exe`).
 2. Open **Settings** and add your Polygon **API Key** and **API Secret** (generated at `https://polygon.codeforces.com/settings`), then click **Test Connection**.
 3. Open **Problems** to browse your Polygon problems, click **Prefetch All** (or open any problem) to populate the local cache, and author statements, tests, files, solutions, and packages seamlessly.
-4. Use **Workspace Studio** to initialize a local multi-language folder, **Pull** from Polygon, edit locally, and **Push** selected sections & languages back to Polygon with one-click commit.
+4. Use **Create Problem** to initialize a local multi-language workspace. Edit and test locally, then choose **Create remote problem** when you are ready to publish to Polygon.
+
+### AI Agents (MCP)
+
+Install the CLI and configure a local stdio server in your MCP client. Pass an absolute path to one existing PYP workspace:
+
+```json
+{
+  "mcpServers": {
+    "pyp": {
+      "command": "pyp",
+      "args": ["mcp", "serve", "--workspace", "C:/problems/my-problem"]
+    }
+  }
+}
+```
+
+PYP MCP edits local statement sections only. It does not publish to Polygon or expose API credentials. Review AI changes in your local workspace before publishing.
 
 ### CLI
 
@@ -210,7 +229,7 @@ flowchart LR
   end
 
   Core["@pyp/core\n80-Endpoint Polygon SDK\nSHA-512 Signer • Profiles • Workspace Sync"]
-  I18n["@pyp/i18n\n5 UI Locales (451 keys)\n24+ Polygon Statement Languages"]
+  I18n["@pyp/i18n\n5 UI Locales\n24+ Polygon Statement Languages"]
 
   IPC --> Core
   IPC --> I18n
@@ -227,19 +246,19 @@ flowchart LR
 | Package | Description | Tests |
 | --- | --- | --- |
 | [`@pyp/core`](packages/core) | Complete TypeScript SDK for all **80** official Polygon API endpoints, SHA-512 signer, `POLYGON_API_CATALOG`, `ProfileStore`, and local workspace pull/push engine | 22 / 22 |
-| [`@pyp/i18n`](packages/i18n) | Zero-dependency i18n package (**451** keys with 100% parity across `vi`, `en`, `zh`, `ja`, `ru`) and 24-language Polygon statement registry | 11 / 11 |
+| [`@pyp/i18n`](packages/i18n) | Zero-dependency i18n package (translation-key parity across `vi`, `en`, `zh`, `ja`, `ru`) and 24-language Polygon statement registry | 11 / 11 |
 | [`@pyp/server`](packages/server) | Local Express HTTP backend & Polygon API proxy (`--web` fallback mode & integration testing) | 5 / 5 |
 | [`@pyp/cli`](packages/cli) | Multi-language `pyp` CLI covering every Polygon workflow and all 80 API endpoints | 5 / 5 |
 | [`@pyp/web`](packages/web) | React 18 + Vite + TypeScript + Tailwind CSS + KaTeX Studio UI (dual Electron IPC + HTTP adapter) | 17 / 17 |
 | [`@pyp/desktop`](packages/desktop) | Native Electron Desktop App with OS menus, file/folder dialogs, concurrency-8 prefetcher, In-App Auto-Updater, and Windows `.exe` packaging | 26 / 26 |
 
-**Total Automated Test Suite:** **86 / 86** passing across 13 Vitest suites.
+Run `npm test` for current results. Regression coverage includes workspace publishing, path confinement, authentication, request signing, preview rendering, permissions, and desktop IPC/updater behavior.
 
 ---
 
 ## Development
 
-Requirements: **Node.js >= 18** (tested on Node 22 and Node 24).
+Development requires **Node.js >= 22.12** (Node 24 recommended) for the current test runner and Electron tooling. The prebuilt CLI targets Node.js 18 and later.
 
 ```bash
 # 1. Install all workspace dependencies

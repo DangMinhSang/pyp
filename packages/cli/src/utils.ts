@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import readline from 'node:readline/promises';
+import { Writable } from 'node:stream';
 import { stdin as input, stdout as output } from 'node:process';
 import chalk from 'chalk';
 
@@ -140,6 +141,40 @@ export async function promptInput(question: string, defaultVal = ''): Promise<st
     return answer.trim() || defaultVal;
   } finally {
     rl.close();
+  }
+}
+
+export async function promptSecret(
+  question: string,
+  streams: { input?: typeof input; output?: typeof output } = {}
+): Promise<string> {
+  const secretInput = streams.input ?? input;
+  const secretOutput = streams.output ?? output;
+  if (!secretInput.isTTY) return '';
+
+  const wasRaw = Boolean(secretInput.isRaw);
+  const wasPaused = secretInput.isPaused();
+  const mutedOutput = new Writable({
+    write(_chunk, _encoding, callback) {
+      callback();
+    },
+  });
+  const rl = readline.createInterface({ input: secretInput, output: mutedOutput, terminal: true });
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  rl.once('SIGINT', cancel);
+  rl.once('close', cancel);
+  try {
+    secretOutput.write(`${question}: `);
+    return (await rl.question('', { signal: controller.signal })).trim();
+  } finally {
+    rl.removeListener('SIGINT', cancel);
+    rl.removeListener('close', cancel);
+    rl.close();
+    secretInput.setRawMode?.(wasRaw);
+    if (wasPaused) secretInput.pause();
+    mutedOutput.end();
+    secretOutput.write('\n');
   }
 }
 

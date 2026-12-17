@@ -101,6 +101,9 @@ async function startMockPolygon() {
       };
 
       switch (method) {
+        case 'problem.create':
+          ok({ id: 1101, name: String(params.name), owner: 'author', accessType: 'OWNER' });
+          return;
         case 'problems.list':
           ok([
             {
@@ -298,6 +301,7 @@ describe('@pyp/cli commands & integration', () => {
       'init',
       'pull',
       'push',
+      'publish',
       'ui',
       'problems',
       'contest',
@@ -323,6 +327,16 @@ describe('@pyp/cli commands & integration', () => {
     ]) {
       expect(names).toContain(expected);
     }
+  });
+
+  it('lists checker presets without creating a workspace or using credentials', async () => {
+    for (const args of [['--list-checkers'], ['checkers']]) {
+      const result = await execCli(['--json', 'init', ...args]);
+      const data = JSON.parse(result.stdout);
+      expect(data.defaultChecker).toBe('tokens');
+      expect(data.checkers).toEqual(expect.arrayContaining([expect.objectContaining({ id: 'custom' })]));
+    }
+    expect(mockPolygon.recorded).toHaveLength(0);
   });
 
   it('manages auth profiles & config lang', async () => {
@@ -354,6 +368,47 @@ describe('@pyp/cli commands & integration', () => {
     const cfg = JSON.parse(showRes.stdout) as { defaultLang: string; activeProfile: string };
     expect(cfg.defaultLang).toBe('vi');
     expect(cfg.activeProfile).toBe('main');
+  });
+
+  it('initializes offline starter fixtures and honors checker and library flags', async () => {
+    const dir = path.join(tmpDir, 'offline-starter');
+    const result = await execCli(['--json', 'init', dir, '--checker', 'integers']);
+    expect(JSON.parse(result.stdout).project.checker).toBe('std::ncmp.cpp');
+    expect(fs.statSync(path.join(dir, 'testlib.h')).size).toBeGreaterThan(100_000);
+    expect(fs.existsSync(path.join(dir, 'files/source/gen.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'files/source/validator.cpp'))).toBe(true);
+    expect(fs.existsSync(path.join(dir, 'solutions/main.cpp'))).toBe(true);
+    const leanDir = path.join(tmpDir, 'lean-starter');
+    const lean = await execCli(['--json', 'init', leanDir, '--checker', 'custom', '--no-libraries']);
+    expect(JSON.parse(lean.stdout).project.checker).toBe('checker.cpp');
+    expect(fs.existsSync(path.join(leanDir, 'testlib.h'))).toBe(false);
+    expect(fs.existsSync(path.join(leanDir, 'files/source/checker.cpp'))).toBe(true);
+    await expect(execCli(['--json', 'init', path.join(tmpDir, 'bad-starter'), '--checker', 'not-a-preset'])).rejects.toThrow();
+  });
+
+  it('publishes real fixtures with opt-in creation, remembered IDs, and commit flags', async () => {
+    const dir = path.join(tmpDir, 'publish-fixture');
+    await execCli(['--json', 'init', dir, '--name', 'Publish fixture', '--no-libraries']);
+    const before = mockPolygon.recorded.length;
+    await expect(execCli(['--json', 'publish', dir])).rejects.toThrow(/problem ID/i);
+    for (const flags of [['--problem-id', '0'], ['--problem-id', '9007199254740992'], ['--create', '--problem-id', '101']]) {
+      await expect(execCli(['--json', 'publish', dir, ...flags])).rejects.toThrow();
+    }
+    expect(mockPolygon.recorded).toHaveLength(before);
+    const created = await execCli(['--json', 'publish', dir, '--create', '--sections', 'info,statements',
+      '--langs', 'en', '--commit', '--message', 'CLI publish fixture', '--minor', '--stop-on-error']);
+    expect(JSON.parse(created.stdout)).toMatchObject({ ok: true, created: true, problemId: 1101 });
+    const manifest = () => JSON.parse(fs.readFileSync(path.join(dir, 'problem.json'), 'utf8'));
+    expect(manifest().problemId).toBe(1101);
+    const commit = mockPolygon.recorded.slice(before).find((call) => call.method === 'problem.commitChanges');
+    expect(commit?.params.message).toBe('CLI publish fixture');
+    expect(commit?.params.minorChanges).toBe('true');
+    const repeated = await execCli(['--json', 'publish', dir, '--create', '--sections', 'info']);
+    expect(JSON.parse(repeated.stdout)).toMatchObject({ ok: true, created: false, problemId: 1101 });
+    expect(mockPolygon.recorded.slice(before).filter((call) => call.method === 'problem.create')).toHaveLength(1);
+    const existing = await execCli(['--json', 'publish', dir, '--problem-id', '101', '--sections', 'info']);
+    expect(JSON.parse(existing.stdout)).toMatchObject({ ok: true, created: false, problemId: 101 });
+    expect(manifest().problemId).toBe(101);
   });
 
   it('initializes, pushes, and pulls multi-language UTF-8 workspaces', async () => {

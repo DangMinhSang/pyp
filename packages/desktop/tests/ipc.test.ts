@@ -119,6 +119,7 @@ function createMockHarness(overrides?: {
       ok: true,
       steps: [{ section: 'info', ok: true }, { section: 'statements', ok: true }],
     })),
+    publishWorkspace: vi.fn(async () => ({ ok: true, problemId: 123, created: true, steps: [] })),
     ...overrides?.core,
   };
 
@@ -140,6 +141,7 @@ function createMockHarness(overrides?: {
 
   const files = new Map<string, Buffer>();
   const fsApi: DesktopFsApi = {
+    stat: vi.fn(async () => ({ isDirectory: () => true, isFile: () => false, size: 0 })),
     mkdir: vi.fn(async () => undefined),
     readFile: vi.fn(async (filePath: string) => {
       const existing = files.get(filePath);
@@ -407,7 +409,7 @@ describe('@pyp/desktop IPC handlers', () => {
         name: '../../evil.txt',
         fileBase64: Buffer.from('nope').toString('base64'),
       }),
-    ).rejects.toThrow(/traversal|Invalid resource filename/i);
+    ).rejects.toThrow(/traversal|Invalid resource filename|path separators/i);
 
     const pulled = await handlers.pullWorkspace({ problemId: 12345, includeTests: true });
     expect(pulled.ok).toBe(true);
@@ -428,7 +430,7 @@ describe('@pyp/desktop IPC handlers', () => {
     const { handlers, dialog, shell, fsApi, files } = createMockHarness();
 
     const folder = await handlers.pickFolder();
-    expect(folder).toBe('/mock/picked/folder');
+    expect(folder).toBe(path.resolve('/mock/picked/folder'));
 
     vi.mocked(dialog.showOpenDialog).mockResolvedValueOnce({ canceled: true, filePaths: [] });
     expect(await handlers.pickFolder()).toBeNull();
@@ -440,7 +442,7 @@ describe('@pyp/desktop IPC handlers', () => {
     });
     const pickedText = await handlers.pickFile({ title: 'Pick LaTeX' });
     expect(pickedText).toMatchObject({
-      path: '/tmp/statement.tex',
+      path: path.resolve('/tmp/statement.tex'),
       name: 'statement.tex',
       text: 'hello Tiếng Việt 你好',
     });
@@ -477,6 +479,83 @@ describe('@pyp/desktop IPC handlers', () => {
 
     await expect(handlers.openExternal('file:///C:/Windows/System32/calc.exe')).rejects.toThrow(/Blocked unsafe URL protocol/i);
     await expect(handlers.openExternal('javascript:alert(1)')).rejects.toThrow(/Blocked unsafe URL protocol/i);
+  });
+
+  it('publishes with push-compatible options, optional create/ID, and full core result', async () => {
+    const { handlers, core, client } = createMockHarness();
+    const options = {
+      sections: ['info', 'statements'], languages: ['vi'], commit: true,
+      commitMessage: 'Publish statement', minorChanges: false,
+    };
+    const result = { ok: false, problemId: 123, created: true, steps: [{ status: 'error' }] };
+    vi.mocked(core.publishWorkspace).mockResolvedValueOnce(result);
+    expect(await handlers.publishWorkspace({ dir: 'draft', profile: 'default', create: true, ...options })).toEqual(result);
+    expect(core.createClient).toHaveBeenLastCalledWith({ profile: 'default' });
+    expect(core.publishWorkspace).toHaveBeenLastCalledWith(client, path.resolve('/tmp/pyp-workspace/draft'), {
+      ...options, create: true, problemId: undefined,
+    });
+    await handlers.publishWorkspace({ problemId: 789, create: false });
+    expect(core.publishWorkspace).toHaveBeenLastCalledWith(client, handlers.getWorkspaceDir(), expect.objectContaining({
+      problemId: 789, create: false,
+    }));
+    await handlers.publishWorkspace({});
+    expect(core.publishWorkspace).toHaveBeenLastCalledWith(client, handlers.getWorkspaceDir(), expect.objectContaining({
+      problemId: undefined, create: undefined,
+    }));
+    expect(core.pushWorkspace).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    null, { problemId: 0 }, { problemId: -1 }, { problemId: 1.5 },
+    { problemId: Number.MAX_SAFE_INTEGER + 1 }, { problemId: [1] },
+    { create: 'true' }, { create: true, problemId: 123 }, { dir: 'https://attacker.example' },
+  ])('rejects invalid publish payload before Polygon calls: %j', async (payload) => {
+    const { handlers, core } = createMockHarness();
+    await expect(handlers.publishWorkspace(payload as never)).rejects.toThrow();
+    expect(core.createClient).not.toHaveBeenCalled();
+    expect(core.publishWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('rejects stale explicit profiles for push and publish without falling back', async () => {
+    const { handlers, core } = createMockHarness({ core: {
+      createClient: vi.fn(async () => { throw new Error('Polygon profile "deleted" not found'); }),
+    } });
+    await expect(handlers.pushWorkspace({ profile: 'deleted', problemId: 123 })).rejects.toThrow(/not found/);
+    await expect(handlers.publishWorkspace({ profile: 'deleted', create: true })).rejects.toThrow(/not found/);
+    expect(core.createClient).toHaveBeenNthCalledWith(1, { profile: 'deleted' });
+    expect(core.createClient).toHaveBeenNthCalledWith(2, { profile: 'deleted' });
+    expect(core.pushWorkspace).not.toHaveBeenCalled();
+    expect(core.publishWorkspace).not.toHaveBeenCalled();
+  });
+
+  it('guards every registered channel, including publish, before invoking handlers', async () => {
+    const { handlers, core } = createMockHarness();
+    const registered = new Map<string, (...args: unknown[]) => unknown>();
+    const ipcMain = {
+      handle: (channel: string, listener: (...args: unknown[]) => unknown) => { registered.set(channel, listener); },
+      removeHandler: (channel: string) => { registered.delete(channel); },
+    };
+    registerIpcHandlers(ipcMain, handlers);
+    for (const listener of registered.values()) {
+      expect(() => listener({})).toThrow(/untrusted sender/);
+    }
+    const trusted = {};
+    registerIpcHandlers(ipcMain, handlers, (event) => event === trusted);
+    expect(() => registered.get(IPC_CHANNELS.PUBLISH_WORKSPACE)!({}, { create: true })).toThrow(/untrusted sender/);
+    await registered.get(IPC_CHANNELS.PUBLISH_WORKSPACE)!(trusted, { create: true });
+    expect(core.publishWorkspace).toHaveBeenCalledTimes(1);
+  });
+
+  it('blocks workspace resource directory and destination symlink escapes', async () => {
+    const root = path.resolve('/tmp/pyp-workspace');
+    const realpath = vi.fn(async (value: string) => value === path.join(root, 'resources') ? path.resolve('/outside') : value);
+    const { handlers, fsApi } = createMockHarness({ fs: { realpath } });
+    const payload = { name: 'sample.png', fileBase64: 'eA==' };
+    await expect(handlers.saveWorkspaceResource(payload)).rejects.toThrow(/escapes workspace/);
+    expect(fsApi.writeFile).not.toHaveBeenCalled();
+    realpath.mockImplementation(async (value: string) => value.endsWith('sample.png') ? path.resolve('/outside/sample.png') : value);
+    await expect(handlers.saveWorkspaceResource(payload)).rejects.toThrow(/escapes workspace/);
+    expect(fsApi.writeFile).not.toHaveBeenCalled();
   });
 
   it('syncs native OS theme via setNativeTheme and rejects invalid modes', async () => {

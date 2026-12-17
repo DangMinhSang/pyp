@@ -1,3 +1,5 @@
+import type { McpAuditHistory } from '@pyp/core';
+
 export type MenuAction =
   | 'open-workspace'
   | 'new-problem'
@@ -185,6 +187,7 @@ export interface SampleTestEntry {
   index: number;
   input: string;
   output: string;
+  outputUnavailable?: boolean;
 }
 
 export interface PrefetchProblemBundle {
@@ -213,6 +216,7 @@ export interface GetWorkspaceResponse {
   exists: boolean;
   dir: string;
   project?: unknown;
+  mcpHistory?: McpAuditHistory;
 }
 
 export interface InitWorkspaceResponse {
@@ -276,6 +280,17 @@ export interface PushWorkspaceResponse {
   steps: unknown[];
 }
 
+export interface PublishWorkspacePayload extends Omit<PushWorkspacePayload, 'problemId'> {
+  create?: boolean;
+  problemId?: number;
+}
+
+export interface PublishWorkspaceResponse extends PushWorkspaceResponse {
+  problemId: number;
+  created: boolean;
+  commitResult?: unknown;
+}
+
 export interface FileFilter {
   name: string;
   extensions: string[];
@@ -330,12 +345,13 @@ export interface PypDesktopApi {
   onPrefetchProgress(callback: (ev: PrefetchProgressEvent) => void): () => void;
 
   // Local Problem Workspace
-  getWorkspace(dir?: string): Promise<GetWorkspaceResponse>;
+  getWorkspace(dir?: string, view?: 'mcp-history'): Promise<GetWorkspaceResponse>;
   initWorkspace(opts?: Record<string, unknown>): Promise<InitWorkspaceResponse>;
   saveWorkspace(payload: SaveWorkspacePayload): Promise<SaveWorkspaceResponse>;
   saveWorkspaceResource(payload: SaveWorkspaceResourcePayload): Promise<SaveWorkspaceResourceResponse>;
   pullWorkspace(payload: PullWorkspacePayload): Promise<PullWorkspaceResponse>;
   pushWorkspace(payload: PushWorkspacePayload): Promise<PushWorkspaceResponse>;
+  publishWorkspace(payload: PublishWorkspacePayload): Promise<PublishWorkspaceResponse>;
 
   // Native OS Desktop Features
   pickFolder(defaultPath?: string): Promise<string | null>;
@@ -432,6 +448,11 @@ export interface PypCoreAdapter {
       minorChanges?: boolean;
     },
   ): Promise<{ ok: boolean; steps: unknown[] }>;
+  publishWorkspace(
+    client: CoreClientHandle,
+    dir: string,
+    opts: Omit<PublishWorkspacePayload, 'dir' | 'profile'>,
+  ): Promise<PublishWorkspaceResponse>;
 }
 
 export interface DesktopDialogApi {
@@ -451,6 +472,7 @@ export interface DesktopDialogApi {
 export interface DesktopShellApi {
   openPath(targetPath: string): Promise<string>;
   openExternal(url: string): Promise<void>;
+  showItemInFolder?(targetPath: string): void;
 }
 
 export interface DesktopNativeThemeApi {
@@ -464,8 +486,16 @@ export interface DesktopUpdaterApi {
   installUpdate(): Promise<InstallUpdateResult>;
 }
 
+export interface DesktopFsStat {
+  isDirectory(): boolean;
+  isFile(): boolean;
+  size: number;
+}
+
 export interface DesktopFsApi {
   mkdir(dirPath: string, options?: { recursive?: boolean }): Promise<string | undefined>;
   readFile(filePath: string): Promise<Buffer>;
   writeFile(filePath: string, data: Buffer): Promise<void>;
+  stat?(filePath: string): Promise<DesktopFsStat>;
+  realpath?(filePath: string): Promise<string>;
 }

@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
@@ -9,6 +10,7 @@ import {
   initProblemWorkspace,
   loadProblemWorkspace,
   pullProblemFromPolygon,
+  publishProblemWorkspace,
   pushProblemToPolygon,
   saveProblemWorkspace,
   type InitWorkspaceOptions,
@@ -37,9 +39,9 @@ function readDesktopVersion(): string {
   try {
     const pkgPath = path.resolve(__dirname, '../package.json');
     const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string };
-    return pkg.version || '1.1.0';
+    return pkg.version || '1.2.0';
   } catch {
-    return '1.1.0';
+    return '1.2.0';
   }
 }
 
@@ -138,14 +140,16 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
   // Keep PolygonClient instances warm per profile key to avoid re-reading config.json
   // on every call and to preserve Node's undici HTTP Keep-Alive / TLS connection pool.
   const clientCache = new Map<string, WrappedCoreClientHandle>();
-  let cachedConfigMtimeMs: number | null = null;
+  let cachedConfigFingerprint: string | null = null;
   let cachedEnvFingerprint: string | null = null;
 
-  const readConfigMtimeMs = (): number => {
+  const readConfigFingerprint = (): string => {
     try {
-      return fs.statSync(store.getConfigPath()).mtimeMs;
+      const stat = fs.statSync(store.getConfigPath());
+      const digest = createHash('sha256').update(fs.readFileSync(store.getConfigPath())).digest('hex');
+      return `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}:${digest}`;
     } catch {
-      return -1;
+      return 'missing';
     }
   };
 
@@ -154,20 +158,20 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
 
   const invalidateClientCache = (): void => {
     clientCache.clear();
-    cachedConfigMtimeMs = null;
+    cachedConfigFingerprint = null;
     cachedEnvFingerprint = null;
   };
 
   const ensureClientCacheFresh = (): void => {
-    const mtime = readConfigMtimeMs();
+    const cfgFp = readConfigFingerprint();
     const envFp = readEnvFingerprint();
     if (
-      cachedConfigMtimeMs !== null &&
-      (cachedConfigMtimeMs !== mtime || cachedEnvFingerprint !== envFp)
+      cachedConfigFingerprint !== null &&
+      (cachedConfigFingerprint !== cfgFp || cachedEnvFingerprint !== envFp)
     ) {
       clientCache.clear();
     }
-    cachedConfigMtimeMs = mtime;
+    cachedConfigFingerprint = cfgFp;
     cachedEnvFingerprint = envFp;
   };
 
@@ -232,31 +236,30 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
 
     async createClient(options) {
       // Ad-hoc credentials (e.g. testProfile with unsaved keys) bypass cache
-      if (options?.apiKey) {
-        const storedSecret = options.profile
-          ? store.getProfile(options.profile)?.apiSecret
-          : undefined;
-        const apiSecret = options.apiSecret || storedSecret;
-        if (!apiSecret) {
-          throw new Error('Polygon API secret is required to test credentials');
-        }
+      const profileName = options?.profile?.trim() || undefined;
+      if (options?.apiKey || options?.apiSecret || options?.apiUrl) {
+        const storedProfile = store.resolveProfile(profileName);
+        const apiKey = options?.apiKey?.trim() || storedProfile?.apiKey;
+        const apiSecret = options?.apiSecret?.trim() || storedProfile?.apiSecret;
+        if (!apiKey || !apiSecret) throw new Error('Polygon API key and secret are required to test credentials');
         return wrapPolygonClient(
           new PolygonClient({
-            apiKey: options.apiKey,
+            apiKey,
             apiSecret,
-            baseUrl: options.apiUrl,
+            baseUrl: options?.apiUrl?.trim() || storedProfile?.apiUrl,
+            defaultPin: storedProfile?.pin,
           }),
         );
       }
 
       ensureClientCacheFresh();
-      const cacheKey = options?.profile?.trim() || '__default__';
+      const cacheKey = profileName === undefined ? 'default:' : `profile:${profileName}`;
       const cached = clientCache.get(cacheKey);
       if (cached) {
         return cached;
       }
 
-      const client = store.createClient(options?.profile);
+      const client = store.createClient(profileName);
       const wrapped = wrapPolygonClient(client);
       clientCache.set(cacheKey, wrapped);
       return wrapped;
@@ -283,6 +286,8 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
         testset: typeof opts?.testset === 'string' ? opts.testset : undefined,
         format: opts?.format === 'yaml' || opts?.format === 'json' ? opts.format : undefined,
         overwrite: typeof opts?.overwrite === 'boolean' ? opts.overwrite : undefined,
+        checker: typeof opts?.checker === 'string' ? opts.checker : undefined,
+        includeLibraries: typeof opts?.includeLibraries === 'boolean' ? opts.includeLibraries : undefined,
       };
       return initProblemWorkspace(dir, initOpts);
     },
@@ -312,6 +317,10 @@ export function createCoreAdapter(configPath?: string): PypCoreAdapter {
         ok: res.ok,
         steps: res.steps,
       };
+    },
+
+    async publishWorkspace(clientHandle, dir, opts) {
+      return publishProblemWorkspace(unwrapPolygonClient(clientHandle), dir, opts);
     },
   };
 }

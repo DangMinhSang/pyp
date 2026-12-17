@@ -1,6 +1,121 @@
 import { describe, expect, it } from 'vitest';
 import { escapeHtml, renderPolygonLatex, validateStatementName } from '../src/lib/latexPreview';
 
+describe('literal TeX and security regressions', () => {
+  it('preserves URL queries, percent encoding, tildes and double hyphens', () => {
+    const url = 'https://example.org/~user/a--b?q=a%20b&next=x_y#part';
+    const escaped = url.replace('&', '&amp;');
+    const html = renderPolygonLatex(`\\url{${url}} then \\href{${url}}{next}`);
+    expect(html.split(`href="${escaped}"`)).toHaveLength(3);
+    expect(html).toContain(`>${escaped}</a>`);
+    expect(html).not.toMatch(/&(?:ndash|nbsp);/);
+    expect(html).not.toContain('&amp;amp;');
+  });
+
+  it('preserves bare URL percent escapes without swallowing subsequent text', () => {
+    const html = renderPolygonLatex('Visit https://example.org/~me/a--b?q=50%25&x=1 after.');
+    expect(html).toContain('https://example.org/~me/a--b?q=50%25&amp;x=1 after.');
+  });
+
+  it('decodes TeX-escaped URL separators once, without decoding HTML entities', () => {
+    const html = renderPolygonLatex(String.raw`\url{https://example.org/a\_b?x=1\&y=50\%25}`);
+    expect(html).toContain('href="https://example.org/a_b?x=1&amp;y=50%25"');
+  });
+
+  it.each(['t', 'tt', 'texttt'])('keeps literal code inside \\%s untouched', (command) => {
+    const body = '-- ~ 50% & <img src=x onerror=bad()> $x$ \\bf{raw}';
+    const html = renderPolygonLatex(`\\${command}{${body}} trailing`);
+    expect(html).toContain(`<code class="tex-tt">${escapeHtml(body)}</code> trailing`);
+    expect(html).not.toContain('<img');
+    expect(html).not.toContain('katex');
+  });
+
+  it.each(['\\verb|', '\\verb*|'])('keeps verbatim delimiter code literal: %s', (command) => {
+    const body = '-- ~ 20% & <svg> $x$ \\url{javascript:bad()}';
+    const html = renderPolygonLatex(`${command}${body}| trailing`);
+    expect(html).toContain(`<code class="tex-tt">${escapeHtml(body)}</code> trailing`);
+    expect(html).not.toContain('<svg');
+    expect(html).not.toContain('<a ');
+  });
+
+  it('does not pre-extract commands from TeX comments', () => {
+    const html = renderPolygonLatex('% \\verb|hidden|\nVisible\n% \\begin{verbatim}hidden\\end{verbatim}\nEnd');
+    expect(html).toContain('Visible');
+    expect(html).toContain('End');
+    expect(html).not.toContain('hidden');
+  });
+
+  it('does not extract verbatim syntax from inside inline code', () => {
+    const source = String.raw`\t{\begin{verbatim}<script>bad()</script>\end{verbatim}}`;
+    const html = renderPolygonLatex(source);
+    expect(html).toContain('<code class="tex-tt">\\begin{verbatim}&lt;script&gt;bad()&lt;/script&gt;\\end{verbatim}</code>');
+    expect(html).not.toContain('<pre');
+  });
+
+  it('keeps verbatim newlines and percent characters; escapes HTML once', () => {
+    const html = renderPolygonLatex('\\begin{verbatim}\n50% & <script>\n-- ~ \\bf{x}\n\\end{verbatim}');
+    expect(html).toContain('<pre class="tex-verbatim">50% &amp; &lt;script&gt;\n-- ~ \\bf{x}</pre>');
+    expect(html).not.toContain('<p><pre');
+  });
+
+  it('distinguishes escaped percent and ampersand from comments and entities', () => {
+    const html = renderPolygonLatex(String.raw`50\% \& A & B % hidden` + '\nnext');
+    expect(html).toContain('50% &amp; A &amp; B');
+    expect(html).toContain('next');
+    expect(html).not.toContain('hidden');
+    expect(html).not.toContain('&amp;amp;');
+  });
+
+  it('keeps escaped braces inside formatting and escaped tilde literal', () => {
+    const html = renderPolygonLatex(String.raw`\bf{a \{b\} \& c} \~ \_ \# \^`);
+    expect(html).toContain('<strong>a {b} &amp; c</strong> ~ _ # ^');
+  });
+
+  it('treats percent after a TeX line break as comment', () => {
+    const html = renderPolygonLatex('first\\\\% hidden\nsecond');
+    expect(html).toContain('first<br />');
+    expect(html).toContain('second');
+    expect(html).not.toContain('hidden');
+  });
+
+  it.each(['javascript:alert(1)', 'data:text/html,<script>bad()</script>', 'vbscript:bad()', 'ftp://example.org', 'https://exam\nple.org'])('rejects unsafe link target %s', (url) => {
+    const html = renderPolygonLatex(`\\href{${url}}{\\bf{label}} \\url{${url}}`);
+    expect(html).not.toContain('<a ');
+    expect(html).not.toContain('<script');
+    expect(html).toContain('<strong>label</strong>');
+  });
+
+  it('escapes quotes in link attributes without creating new attributes', () => {
+    const html = renderPolygonLatex('\\href{https://example.org/?q=" onmouseover="bad()}{<img src=x>}');
+    expect(html).toContain('href="https://example.org/?q=&quot; onmouseover=&quot;bad()"');
+    expect(html).not.toContain('" onmouseover="');
+    expect(html).toContain('&lt;img src=x&gt;');
+  });
+
+  it.each(['javascript:bad()', '//example.org/image.svg', '/\\example.org/x', 'data:image/svg+xml,<svg onload="bad()"/>', '/safe\nunsafe'])('rejects unsafe image resolver URL %s', (url) => {
+    const html = renderPolygonLatex('\\includegraphics{x.png}', { resolveResourceUrl: () => url });
+    expect(html).toContain('tex-img-placeholder');
+    expect(html).not.toContain('<img');
+  });
+
+  it('does not trust KaTeX HTML or link commands', () => {
+    const html = renderPolygonLatex(String.raw`$\href{javascript:alert(1)}{x}$ $\htmlClass{evil}{x}$`);
+    expect(html).not.toContain('href="javascript:');
+    expect(html).not.toContain('class="evil"');
+  });
+
+  it('escapes malformed code and math without hanging', () => {
+    const html = renderPolygonLatex('\\t{<img src=x> $unclosed and \\verb|<script>');
+    expect(html).not.toContain('<img');
+    expect(html).not.toContain('<script');
+    expect(html).toContain('&lt;img');
+  });
+
+  it.each(['\u2028', '\u2029'])('rejects Unicode line separator in statement name', (separator) => {
+    expect(validateStatementName(`Line 1${separator}Line 2`)).toEqual({ valid: false, reason: 'multiline' });
+  });
+});
+
 describe('renderPolygonLatex', () => {
   it('renders inline math $a + b$ with KaTeX', () => {
     const html = renderPolygonLatex('Given $a + b \\le 10^9$, find $x$.');
@@ -84,6 +199,35 @@ describe('renderPolygonLatex', () => {
     expect(html).toContain('配列');
     expect(html).toContain('Дан массив');
     expect(html).toContain('katex');
+  });
+
+  it('composes Vietnamese accents in prose, link labels, and math', () => {
+    const decomposed = 'Tie\u0302\u0301ng Vie\u0323\u0302t';
+    const html = renderPolygonLatex(`${decomposed} \\href{https://example.org}{${decomposed}} $\\text{${decomposed}}$`);
+    expect(html).toContain('<p>Tiếng Việt');
+    expect(html).toContain('>Tiếng Việt</a>');
+    expect(html).toContain('\\text{Tiếng Việt}');
+    expect(html).toContain('class="katex"');
+    expect(html).not.toContain('katex-error');
+  });
+
+  it('joins only compatible Vietnamese shape and tone marks across horizontal whitespace', () => {
+    const source = 'Tie\u0302 \u0301ng Vie\u0323\t\u0302t, đu\u031b \u0300ng, ca\u0301  na\u0323\u0306ng';
+    const html = renderPolygonLatex(source);
+    expect(html).toContain('Tiếng Việt, đừng, cá  nặng');
+    expect(renderPolygonLatex('e\u0306 \u0301')).toContain('\u0115 \u0301');
+    expect(renderPolygonLatex('e\u0302\n\u0301')).not.toContain('ế');
+  });
+
+  it('keeps literal Vietnamese bytes in code, URLs, and resource names', () => {
+    const literal = 'Vie\u0323\u0302t';
+    const url = `https://example.org/${literal}`;
+    const filename = `${literal}.png`;
+    const resolveResourceUrl = (name: string) => name === filename ? '/resource.png' : undefined;
+    const html = renderPolygonLatex(`\\t{${literal}} \\url{${url}} \\includegraphics{${filename}}`, { resolveResourceUrl });
+    expect(html).toContain(`>${literal}</code>`);
+    expect(html).toContain(`href="${url}"`);
+    expect(html).toContain(`src="/resource.png" alt="${filename}"`);
   });
 
   it('prevents XSS in plain text, macros, verbatim, math, and href/url', () => {

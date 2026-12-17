@@ -1,7 +1,12 @@
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
-import { isValidStatementName, PolygonApiError, PolygonClient } from '../src/client.js';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  isValidStatementName,
+  parseContentDispositionFilename,
+  PolygonApiError,
+  PolygonClient,
+} from '../src/client.js';
 import { verifyApiSig, type NormalizedParamEntry } from '../src/signer.js';
 
 const TEST_KEY = 'test-api-key';
@@ -523,5 +528,164 @@ describe('PolygonClient over real HTTP with SHA-512 apiSig verification', () => 
     const problems = await client.problemsList();
     expect(problems).toEqual([]);
     expect(attempts503).toBe(2);
+  });
+
+  it('rejects invalid method names (path traversal) before making any HTTP call', async () => {
+    const client = createClient();
+
+    for (const badMethod of [
+      '../../etc/passwd',
+      'problem.info?evil=1',
+      'problem/info',
+      'invalid',
+      'problem.info#frag',
+      '123.abc',
+    ]) {
+      await expect(client.callRaw(badMethod, {})).rejects.toThrow(/Invalid Polygon API method name/);
+    }
+    expect(recorded).toHaveLength(0);
+  });
+
+  it('sanitizes Content-Disposition filenames to prevent path traversal and reserved device names', async () => {
+    expect(
+      parseContentDispositionFilename("attachment; filename*=UTF-8''..%2F..%2Fevil.cmd"),
+    ).toBe('evil.cmd');
+    expect(
+      parseContentDispositionFilename('attachment; filename="..\\..\\evil.bat"'),
+    ).toBe('evil.bat');
+    expect(parseContentDispositionFilename('attachment; filename=".."')).toBeUndefined();
+    expect(parseContentDispositionFilename('attachment; filename="."')).toBeUndefined();
+    expect(parseContentDispositionFilename('attachment; filename="CON.exe"')).toBeUndefined();
+    expect(parseContentDispositionFilename('attachment; filename="bad\x00file.zip"')).toBeUndefined();
+
+    customHandler = (_req, res) => {
+      res.writeHead(200, {
+        'Content-Type': 'application/zip',
+        'Content-Disposition': "attachment; filename*=UTF-8''..%2F..%2Fpkg-101.zip",
+      });
+      res.end(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+    };
+
+    const client = createClient();
+    const pkg = await client.problemPackage({ problemId: 101, packageId: 1 });
+    expect(pkg.filename).toBe('pkg-101.zip');
+  });
+
+  it('never auto-retries non-idempotent write methods on 503 and short-circuits pre-aborted signals', async () => {
+    let writeAttempts = 0;
+    customHandler = (_req, res) => {
+      writeAttempts++;
+      res.writeHead(503, { 'Content-Type': 'text/plain' });
+      res.end('Upstream unavailable');
+    };
+
+    const client = createClient({ maxRetries: 3, retryDelayMs: 5 });
+
+    await expect(client.problemCreate({ name: 'dup-test' })).rejects.toThrow(/HTTP 503/);
+    expect(writeAttempts).toBe(1);
+
+    writeAttempts = 0;
+    await expect(client.problemCommitChanges({ problemId: 1, message: 'msg' })).rejects.toThrow(
+      /HTTP 503/,
+    );
+    expect(writeAttempts).toBe(1);
+
+    writeAttempts = 0;
+    await expect(client.problemBuildPackage({ problemId: 1, full: true, verify: true })).rejects.toThrow(
+      /HTTP 503/,
+    );
+    expect(writeAttempts).toBe(1);
+
+    writeAttempts = 0;
+    await expect(client.problemAddIssue({ problemId: 1, type: 'BUG', content: 'x' })).rejects.toThrow(
+      /HTTP 503/,
+    );
+    expect(writeAttempts).toBe(1);
+
+    // Pre-aborted AbortSignal must reject immediately without making any HTTP request
+    recorded = [];
+    const controller = new AbortController();
+    controller.abort(new Error('already cancelled'));
+    await expect(
+      client.callRaw('problems.list', {}, { signal: controller.signal }),
+    ).rejects.toThrow(/aborted/i);
+    expect(recorded).toHaveLength(0);
+  });
+
+  it('serializes raw array parameters with endpoint separators while preserving repeated testIndex values and valid signatures', async () => {
+    const client = createClient();
+    await client.callRaw('problem.saveTags', { problemId: 1, tags: ['dp', 'graphs'] });
+    expect(recorded.at(-1)?.fields.tags).toEqual(['dp,graphs']);
+    await client.callRaw('problem.saveTags', { problemId: 1, tags: [] });
+    expect(recorded.at(-1)?.fields.tags).toEqual(['']);
+    await client.callRaw('problem.saveFile', { problemId: 1, type: 'resource', name: 'data.bin', file: Buffer.from([0, 255]), forTypes: ['cpp.*', 'java.*'], stages: ['COMPILE', 'RUN'], assets: ['CHECKER', 'SOLUTION'] });
+    expect(recorded.at(-1)?.fields.forTypes).toEqual(['cpp.*;java.*']);
+    expect(recorded.at(-1)?.fields.stages).toEqual(['COMPILE;RUN']);
+    expect(recorded.at(-1)?.fields.assets).toEqual(['CHECKER;SOLUTION']);
+    await client.callRaw('problem.setTestGroup', { problemId: 1, testset: 'tests', testGroup: 'g1', testIndices: [1, 2], testIndex: [3, 4] });
+    expect(recorded.at(-1)?.fields.testIndices).toEqual(['1,2']);
+    expect(recorded.at(-1)?.fields.testIndex).toEqual(['3', '4']);
+    await client.callRaw('problem.saveTestGroup', { problemId: 1, testset: 'tests', group: 'g1', dependencies: ['samples', 'g0'] });
+    expect(recorded.at(-1)?.fields.dependencies).toEqual(['samples,g0']);
+  });
+
+  it('retries transient JSON HTTP failures only for safe calls and never retries network-failed writes by default', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>();
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: 'FAILED', comment: 'busy' }), { status: 503 }));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: 'OK', result: [] })));
+    const client = createClient({ fetch, maxRetries: 2, retryDelayMs: 1 });
+    await expect(client.problemsList()).resolves.toEqual([]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fetch.mockClear();
+    fetch.mockRejectedValue(new TypeError('connection reset'));
+    await expect(client.problemCreate({ name: 'one write' })).rejects.toThrow(/Network error/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    fetch.mockReset();
+    fetch.mockRejectedValueOnce(new TypeError('connection reset'));
+    fetch.mockResolvedValueOnce(new Response(JSON.stringify({ status: 'OK' })));
+    await client.callRaw('problem.saveNote', { problemId: 1, note: 'same value' }, { retryable: true });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    fetch.mockReset();
+    fetch.mockResolvedValue(new Response('busy', { status: 503 }));
+    await expect(client.callRaw('problems.list', {}, { retryable: false })).rejects.toThrow(/HTTP 503/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps timeout and cancellation active while consuming response bodies', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockImplementation(async (_url, options) => {
+      const body = new ReadableStream<Uint8Array>({
+        start(controller) {
+          options?.signal?.addEventListener('abort', () => controller.error(options.signal?.reason), { once: true });
+        },
+      });
+      return new Response(body, { headers: { 'Content-Type': 'application/json' } });
+    });
+    const client = createClient({ fetch, maxRetries: 0, timeoutMs: 30 });
+    await expect(client.problemsList()).rejects.toThrow(/timed out/);
+    const controller = new AbortController();
+    const pending = client.callRaw('problems.list', {}, { signal: controller.signal, timeoutMs: 1000 });
+    setTimeout(() => controller.abort(new Error('cancel body')), 10);
+    await expect(pending).rejects.toThrow(/aborted/i);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0][1]?.redirect).toBe('error');
+  });
+
+  it('rejects invalid JSON response shapes without retrying and unsafe trailing-dot download names', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(new Response('null'));
+    const client = createClient({ fetch, maxRetries: 3, retryDelayMs: 1 });
+    await expect(client.problemsList()).rejects.toThrow(/response object/);
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(parseContentDispositionFilename('attachment; filename="unsafe.zip."')).toBeUndefined();
+    expect(parseContentDispositionFilename('attachment; filename="data:secret"')).toBeUndefined();
+  });
+
+  it('cancels retry backoff without another network attempt and returns PolygonApiError', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockRejectedValue(new TypeError('offline'));
+    const client = createClient({ fetch, maxRetries: 3, retryDelayMs: 200 });
+    const controller = new AbortController();
+    const pending = client.callRaw('problems.list', {}, { signal: controller.signal });
+    setTimeout(() => controller.abort(new Error('cancel retry')), 10);
+    await expect(pending).rejects.toMatchObject({ name: 'PolygonApiError', comment: 'Request was aborted', isNetworkError: true });
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 });

@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Archive,
@@ -23,7 +23,7 @@ import { Modal } from '../components/Modal';
 import type { PolygonPackage } from '../types/polygon';
 
 const CARD_CLS =
-  'rounded-2xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 shadow-sm dark:shadow-none';
+  'rounded-lg border border-neutral-200 dark:border-neutral-700/80 bg-white dark:bg-neutral-900';
 
 function sortPackagesDesc(list: PolygonPackage[] | undefined): PolygonPackage[] {
   if (!Array.isArray(list)) return [];
@@ -31,15 +31,42 @@ function sortPackagesDesc(list: PolygonPackage[] | undefined): PolygonPackage[] 
 }
 
 export function PackagesVcsView() {
+  const { activeProfile, activeProblemId } = useApp();
+  return <PackagesVcsPanel key={JSON.stringify([activeProfile, activeProblemId])} />;
+}
+
+function PackagesVcsPanel() {
   const {
     activeProblemId,
+    activeProfile,
     activeProblemBundle,
     problemPrefetchState,
     prefetchProblem,
-    updateProblemCache,
-    toast,
+    updateProblemCache: updateCache,
+    toast: appToast,
   } = useApp();
   const { t } = useI18n();
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const toast = useMemo(() => ({
+    success: (...args: Parameters<typeof appToast.success>) => {
+      if (mountedRef.current) appToast.success(...args);
+    },
+    error: (...args: Parameters<typeof appToast.error>) => {
+      if (mountedRef.current) appToast.error(...args);
+    },
+    warning: (...args: Parameters<typeof appToast.warning>) => {
+      if (mountedRef.current) appToast.warning(...args);
+    },
+  }), [appToast]);
+  const updateProblemCache = useCallback<typeof updateCache>((id, patch) => {
+    if (mountedRef.current) updateCache(id, patch);
+  }, [updateCache]);
+  const callPolygon = useCallback(<T,>(method: string, params: Record<string, unknown>) =>
+    api.callPolygon<T>(method, params, activeProfile ?? undefined), [activeProfile]);
 
   const [packages, setPackages] = useState<PolygonPackage[]>(() =>
     sortPackagesDesc(activeProblemBundle?.packages)
@@ -58,6 +85,10 @@ export function PackagesVcsView() {
   const [vcsBusy, setVcsBusy] = useState<'update' | 'commit' | 'discard' | null>(null);
   const [discardModalOpen, setDiscardModalOpen] = useState(false);
 
+  const loadSeqRef = useRef(0);
+  const pendingRef = useRef(new Set<string>());
+  const commitDraftRef = useRef({ commitMessage, minorChanges });
+  commitDraftRef.current = { commitMessage, minorChanges };
   const fallbackFetchedRef = useRef<number | null>(null);
 
   const isPrefetchingThis = Boolean(
@@ -65,21 +96,23 @@ export function PackagesVcsView() {
   );
 
   const loadPackages = useCallback(async () => {
-    if (!activeProblemId) return;
+    if (!activeProblemId || !mountedRef.current) return;
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
-      const res = await api.callPolygon<PolygonPackage[]>('problem.packages', {
+      const res = await callPolygon<PolygonPackage[]>('problem.packages', {
         problemId: activeProblemId,
       });
+      if (!mountedRef.current || loadSeqRef.current !== seq) return;
       const sorted = sortPackagesDesc(Array.isArray(res) ? res : []);
       setPackages(sorted);
       updateProblemCache(activeProblemId, { packages: sorted });
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : String(err));
+      if (mountedRef.current && loadSeqRef.current === seq) toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (mountedRef.current && loadSeqRef.current === seq) setLoading(false);
     }
-  }, [activeProblemId, toast, updateProblemCache]);
+  }, [activeProblemId, callPolygon, toast, updateProblemCache]);
 
   // Reset on problem change
   useEffect(() => {
@@ -115,9 +148,11 @@ export function PackagesVcsView() {
 
   const handleBuildPackage = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingRef.current.has('build')) return;
+    pendingRef.current.add('build');
     setBuilding(true);
     try {
-      await api.callPolygon('problem.buildPackage', {
+      await callPolygon('problem.buildPackage', {
         problemId: activeProblemId,
         full: buildFull,
         verify: buildVerify,
@@ -127,11 +162,14 @@ export function PackagesVcsView() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setBuilding(false);
+      pendingRef.current.delete('build');
+      if (mountedRef.current) setBuilding(false);
     }
   };
 
   const handleDownloadPackage = async (pkg: PolygonPackage) => {
+    if (pendingRef.current.has('download')) return;
+    pendingRef.current.add('download');
     setDownloadingId(pkg.id);
     try {
       const filename = `problem-${activeProblemId}-pkg-${pkg.id}-${pkg.type}.zip`;
@@ -142,7 +180,8 @@ export function PackagesVcsView() {
           packageId: pkg.id,
           type: pkg.type,
         },
-        filename
+        filename,
+        activeProfile ?? undefined
       );
       if (res.savedPath) {
         toast.success(`Saved to ${res.savedPath}`);
@@ -152,54 +191,68 @@ export function PackagesVcsView() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setDownloadingId(null);
+      pendingRef.current.delete('download');
+      if (mountedRef.current) setDownloadingId(null);
     }
   };
 
   const handleUpdateWorkingCopy = async () => {
+    if (pendingRef.current.has('vcs')) return;
+    pendingRef.current.add('vcs');
     setVcsBusy('update');
     try {
-      await api.callPolygon('problem.updateWorkingCopy', { problemId: activeProblemId });
+      await callPolygon('problem.updateWorkingCopy', { problemId: activeProblemId });
       toast.success(t('vcs.updated'));
+      if (!mountedRef.current) return;
       void prefetchProblem(activeProblemId, { force: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setVcsBusy(null);
+      pendingRef.current.delete('vcs');
+      if (mountedRef.current) setVcsBusy(null);
     }
   };
 
   const handleCommitChanges = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (pendingRef.current.has('vcs')) return;
+    pendingRef.current.add('vcs');
     setVcsBusy('commit');
     try {
-      await api.callPolygon('problem.commitChanges', {
+      await callPolygon('problem.commitChanges', {
         problemId: activeProblemId,
         message: commitMessage.trim() || undefined,
         minorChanges,
       });
       toast.success(t('vcs.committed'));
-      setCommitMessage('');
-      setMinorChanges(false);
+      if (!mountedRef.current) return;
+      if (commitDraftRef.current.commitMessage === commitMessage) setCommitMessage('');
+      if (commitDraftRef.current.minorChanges === minorChanges) setMinorChanges(false);
       await loadPackages();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setVcsBusy(null);
+      pendingRef.current.delete('vcs');
+      if (mountedRef.current) setVcsBusy(null);
     }
   };
 
   const handleDiscardWorkingCopy = async () => {
+    if (pendingRef.current.has('vcs')) return;
+    pendingRef.current.add('vcs');
     setVcsBusy('discard');
     try {
-      await api.callPolygon('problem.discardWorkingCopy', { problemId: activeProblemId });
+      await callPolygon('problem.discardWorkingCopy', { problemId: activeProblemId });
       toast.success(t('vcs.discarded'));
+      if (!mountedRef.current) return;
       setDiscardModalOpen(false);
+      if (!mountedRef.current) return;
       void prefetchProblem(activeProblemId, { force: true });
     } catch (err) {
       toast.error(err instanceof Error ? err.message : String(err));
     } finally {
-      setVcsBusy(null);
+      pendingRef.current.delete('vcs');
+      if (mountedRef.current) setVcsBusy(null);
     }
   };
 
@@ -212,22 +265,22 @@ export function PackagesVcsView() {
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight text-slate-900 dark:text-slate-50 flex items-center gap-3">
-            <span className="inline-flex items-center justify-center w-10 h-10 rounded-xl bg-indigo-500/15 text-indigo-600 dark:text-indigo-400 border border-indigo-500/25">
+          <h1 className="text-2xl font-semibold tracking-tight text-neutral-900 dark:text-neutral-50 flex items-center gap-3">
+            <span className="inline-flex items-center justify-center w-10 h-10 rounded-md bg-neutral-500/15 text-neutral-600 dark:text-neutral-400 border border-neutral-500/25">
               <Package className="w-5 h-5" />
             </span>
             <span>
               {t('packages.title')} &amp; {t('vcs.title')}
             </span>
           </h1>
-          <div className="flex flex-wrap items-center gap-2.5 mt-1.5 text-sm text-slate-600 dark:text-slate-300">
-            <span className="font-mono font-semibold text-indigo-600 dark:text-indigo-400">
+          <div className="flex flex-wrap items-center gap-2.5 mt-1.5 text-sm text-neutral-600 dark:text-neutral-300">
+            <span className="font-mono font-semibold text-neutral-600 dark:text-neutral-400">
               Problem #{activeProblemId}
             </span>
-            <span className="text-slate-300 dark:text-slate-600">•</span>
+            <span className="text-neutral-300 dark:text-neutral-600">•</span>
             <span>{t('common.itemsCount', { count: packages.length })}</span>
             {isPrefetchingThis && problemPrefetchState ? (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-indigo-500/15 border border-indigo-500/30 text-xs font-medium text-indigo-700 dark:text-indigo-300">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg bg-neutral-500/15 border border-neutral-500/30 text-xs font-medium text-neutral-700 dark:text-neutral-300">
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 <span>
                   {t('problems.fetchingProblem', {
@@ -250,7 +303,7 @@ export function PackagesVcsView() {
           type="button"
           disabled={loading}
           onClick={() => void loadPackages()}
-          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+          className="inline-flex items-center gap-2 h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 disabled:opacity-50 transition-colors"
         >
           <RefreshCw className={cn('w-4 h-4', (loading || isPrefetchingThis) && 'animate-spin')} />
           <span>{t('common.refresh')}</span>
@@ -261,8 +314,8 @@ export function PackagesVcsView() {
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-stretch">
         {/* Working Copy VCS Panel */}
         <div className={cn(CARD_CLS, 'xl:col-span-7 p-6 space-y-5 flex flex-col')}>
-          <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2.5">
+          <div className="flex items-center justify-between gap-3 pb-4 border-b border-neutral-200 dark:border-neutral-800">
+            <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2.5">
               <GitBranch className="w-5 h-5 text-emerald-500" />
               <span>{t('vcs.title')}</span>
             </h2>
@@ -271,7 +324,7 @@ export function PackagesVcsView() {
           {/* Commit Changes Card (Emerald) */}
           <form
             onSubmit={handleCommitChanges}
-            className="rounded-xl border border-emerald-500/35 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] p-4 space-y-3.5"
+            className="rounded-md border border-emerald-500/35 bg-emerald-500/[0.06] dark:bg-emerald-500/[0.08] p-4 space-y-3.5"
           >
             <div className="text-sm font-semibold flex items-center gap-2 text-emerald-700 dark:text-emerald-300">
               <GitCommitHorizontal className="w-4 h-4" />
@@ -282,22 +335,22 @@ export function PackagesVcsView() {
               value={commitMessage}
               onChange={(e) => setCommitMessage(e.target.value)}
               placeholder={t('vcs.commitMessagePlaceholder')}
-              className="w-full px-3.5 py-2.5 text-sm leading-relaxed rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 placeholder:text-slate-400 dark:placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition-colors"
+              className="w-full px-3.5 py-2.5 text-sm leading-relaxed rounded-md border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-950 text-neutral-900 dark:text-neutral-100 placeholder:text-neutral-400 dark:placeholder:text-neutral-500 focus:outline-none focus:ring-2 focus:ring-emerald-500/40 focus:border-emerald-500 transition-colors"
             />
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <label className="inline-flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-200 cursor-pointer">
+              <label className="inline-flex items-center gap-2.5 text-sm text-neutral-700 dark:text-neutral-200 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={minorChanges}
                   onChange={(e) => setMinorChanges(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-emerald-600"
+                  className="h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-emerald-600"
                 />
                 <span>{t('vcs.minorChanges')}</span>
               </label>
               <button
                 type="submit"
                 disabled={vcsBusy !== null}
-                className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
               >
                 {vcsBusy === 'commit' ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -312,13 +365,13 @@ export function PackagesVcsView() {
           {/* Update (Sky) & Discard (Rose) Side-by-Side */}
           <div className="grid grid-cols-1 md:grid-cols-2 gap-4 flex-1">
             {/* Update Working Copy */}
-            <div className="rounded-xl border border-sky-500/35 bg-sky-500/[0.06] dark:bg-sky-500/[0.08] p-4 flex flex-col justify-between gap-4">
+            <div className="rounded-md border border-sky-500/35 bg-sky-500/[0.06] dark:bg-sky-500/[0.08] p-4 flex flex-col justify-between gap-4">
               <div>
                 <div className="text-sm font-semibold flex items-center gap-2 text-sky-700 dark:text-sky-300">
                   <GitPullRequestArrow className="w-4 h-4" />
                   <span>{t('vcs.updateWorkingCopy')}</span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-1.5 leading-relaxed">
                   {t('vcs.updateDescription')}
                 </p>
               </div>
@@ -326,7 +379,7 @@ export function PackagesVcsView() {
                 type="button"
                 disabled={vcsBusy !== null}
                 onClick={() => void handleUpdateWorkingCopy()}
-                className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-sky-600 hover:bg-sky-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-semibold rounded-md bg-sky-600 hover:bg-sky-500 text-white disabled:opacity-50 transition-colors"
               >
                 {vcsBusy === 'update' ? (
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -338,13 +391,13 @@ export function PackagesVcsView() {
             </div>
 
             {/* Discard Working Copy */}
-            <div className="rounded-xl border border-rose-500/35 bg-rose-500/[0.06] dark:bg-rose-500/[0.08] p-4 flex flex-col justify-between gap-4">
+            <div className="rounded-md border border-rose-500/35 bg-rose-500/[0.06] dark:bg-rose-500/[0.08] p-4 flex flex-col justify-between gap-4">
               <div>
                 <div className="text-sm font-semibold flex items-center gap-2 text-rose-700 dark:text-rose-300">
                   <RotateCcw className="w-4 h-4" />
                   <span>{t('vcs.discardWorkingCopy')}</span>
                 </div>
-                <p className="text-xs text-slate-600 dark:text-slate-300 mt-1.5 leading-relaxed">
+                <p className="text-xs text-neutral-600 dark:text-neutral-300 mt-1.5 leading-relaxed">
                   {t('vcs.discardDescription')}
                 </p>
               </div>
@@ -352,7 +405,7 @@ export function PackagesVcsView() {
                 type="button"
                 disabled={vcsBusy !== null}
                 onClick={() => setDiscardModalOpen(true)}
-                className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-semibold rounded-xl bg-rose-600 hover:bg-rose-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                className="w-full inline-flex items-center justify-center gap-2 h-10 px-4 text-sm font-semibold rounded-md bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 transition-colors"
               >
                 <RotateCcw className="w-4 h-4" />
                 <span>{t('vcs.discardWorkingCopy')}</span>
@@ -367,30 +420,30 @@ export function PackagesVcsView() {
           className={cn(CARD_CLS, 'xl:col-span-5 p-6 flex flex-col justify-between gap-5')}
         >
           <div className="space-y-5">
-            <div className="flex items-center justify-between gap-3 pb-4 border-b border-slate-200 dark:border-slate-800">
-              <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-2.5">
-                <Archive className="w-5 h-5 text-indigo-500" />
+            <div className="flex items-center justify-between gap-3 pb-4 border-b border-neutral-200 dark:border-neutral-800">
+              <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100 flex items-center gap-2.5">
+                <Archive className="w-5 h-5 text-neutral-500" />
                 <span>{t('packages.buildPackage')}</span>
               </h2>
-              <Badge tone="indigo">
+              <Badge tone="neutral">
                 {buildFull ? t('packages.full') : t('packages.standard')}
               </Badge>
             </div>
 
             {/* Package Type Segmented Toggle */}
             <div className="space-y-2">
-              <div className="text-sm font-medium text-slate-700 dark:text-slate-200">
+              <div className="text-sm font-medium text-neutral-700 dark:text-neutral-200">
                 {t('packages.type')}
               </div>
-              <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-100 dark:bg-slate-950 p-1">
+              <div className="grid grid-cols-2 gap-1.5 rounded-md border border-neutral-200 dark:border-neutral-700/80 bg-neutral-100 dark:bg-neutral-950 p-1">
                 <button
                   type="button"
                   onClick={() => setBuildFull(false)}
                   className={cn(
                     'py-2.5 px-3 rounded-lg text-sm font-semibold transition-colors',
                     !buildFull
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                      : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
                   )}
                 >
                   {t('packages.standard')}
@@ -401,8 +454,8 @@ export function PackagesVcsView() {
                   className={cn(
                     'py-2.5 px-3 rounded-lg text-sm font-semibold transition-colors',
                     buildFull
-                      ? 'bg-indigo-600 text-white shadow-sm'
-                      : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                      ? 'bg-neutral-900 text-white dark:bg-neutral-100 dark:text-neutral-950'
+                      : 'text-neutral-600 dark:text-neutral-300 hover:text-neutral-900 dark:hover:text-white'
                   )}
                 >
                   {t('packages.full')}
@@ -411,30 +464,30 @@ export function PackagesVcsView() {
             </div>
 
             {/* Verify Option */}
-            <label className="flex items-start gap-3 p-4 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-950/70 hover:border-indigo-400/60 cursor-pointer transition-colors">
+            <label className="flex items-start gap-3 p-4 rounded-md border border-neutral-200 dark:border-neutral-700/80 bg-neutral-50 dark:bg-neutral-950/70 hover:border-neutral-400/60 cursor-pointer transition-colors">
               <input
                 type="checkbox"
                 checked={buildVerify}
                 onChange={(e) => setBuildVerify(e.target.checked)}
-                className="mt-0.5 h-4 w-4 rounded border-slate-300 dark:border-slate-600 text-indigo-600"
+                className="mt-0.5 h-4 w-4 rounded border-neutral-300 dark:border-neutral-600 text-neutral-600"
               />
-              <span className="text-sm font-medium text-slate-800 dark:text-slate-200 leading-relaxed">
+              <span className="text-sm font-medium text-neutral-800 dark:text-neutral-200 leading-relaxed">
                 {t('packages.verify')}
               </span>
             </label>
 
             {/* Latest Package Quick Status */}
             {latestPackage && (
-              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+              <div className="p-4 rounded-md border border-neutral-200 dark:border-neutral-800 bg-neutral-50/80 dark:bg-neutral-950/60 flex flex-wrap items-center justify-between gap-3">
                 <div className="space-y-1">
-                  <div className="text-xs font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">
+                  <div className="text-xs font-semibold uppercase tracking-wider text-neutral-500 dark:text-neutral-400">
                     {t('problems.latestPackage')}
                   </div>
                   <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-mono text-sm font-bold text-indigo-600 dark:text-indigo-400">
+                    <span className="font-mono text-sm font-semibold text-neutral-600 dark:text-neutral-400">
                       #{latestPackage.id}
                     </span>
-                    <span className="font-mono text-xs text-slate-600 dark:text-slate-300">
+                    <span className="font-mono text-xs text-neutral-600 dark:text-neutral-300">
                       r{latestPackage.revision}
                     </span>
                     <PackageStateBadge state={latestPackage.state} />
@@ -445,7 +498,7 @@ export function PackagesVcsView() {
                     type="button"
                     disabled={downloadingId === latestPackage.id}
                     onClick={() => void handleDownloadPackage(latestPackage)}
-                    className="inline-flex items-center gap-1.5 h-9 px-3.5 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+                    className="inline-flex items-center gap-1.5 h-9 px-3.5 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-50 transition-colors"
                   >
                     {downloadingId === latestPackage.id ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -462,7 +515,7 @@ export function PackagesVcsView() {
           <button
             type="submit"
             disabled={building}
-            className="w-full inline-flex items-center justify-center gap-2 h-11 px-5 text-sm font-semibold rounded-xl bg-indigo-600 hover:bg-indigo-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+            className="w-full inline-flex items-center justify-center gap-2 h-11 px-5 text-sm font-semibold rounded-md bg-neutral-900 hover:bg-neutral-800 text-white dark:bg-neutral-100 dark:hover:bg-white dark:text-neutral-950 disabled:opacity-50 transition-colors"
           >
             {building ? (
               <Loader2 className="w-4 h-4 animate-spin" />
@@ -476,10 +529,10 @@ export function PackagesVcsView() {
 
       {/* Packages Table / Animated Spinner */}
       <div className={cn(CARD_CLS, 'overflow-hidden')}>
-        <div className="px-6 py-4 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
+        <div className="px-6 py-4 border-b border-neutral-200 dark:border-neutral-800 flex items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
-            <Package className="w-5 h-5 text-indigo-500" />
-            <h2 className="text-base font-semibold text-slate-900 dark:text-slate-100">
+            <Package className="w-5 h-5 text-neutral-500" />
+            <h2 className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
               {t('packages.title')}
             </h2>
             <Badge tone="neutral">{packages.length}</Badge>
@@ -489,11 +542,10 @@ export function PackagesVcsView() {
         {showPackagesSpinner ? (
           <div className="py-16 px-6 flex flex-col items-center justify-center gap-4 text-center">
             <div className="relative flex items-center justify-center w-14 h-14">
-              <span className="absolute inset-0 rounded-full border-4 border-indigo-500/20 border-t-indigo-500 animate-spin" />
-              <Loader2 className="w-6 h-6 text-indigo-500 animate-spin" />
+              <Loader2 className="w-6 h-6 text-neutral-500 animate-spin" />
             </div>
             <div className="space-y-1">
-              <div className="text-base font-semibold text-slate-900 dark:text-slate-100">
+              <div className="text-base font-semibold text-neutral-900 dark:text-neutral-100">
                 {isPrefetchingThis && problemPrefetchState
                   ? t('problems.fetchingProblem', {
                       id: activeProblemId,
@@ -502,14 +554,14 @@ export function PackagesVcsView() {
                     })
                   : t('common.fetching')}
               </div>
-              <p className="text-sm text-slate-500 dark:text-slate-400 font-mono">
+              <p className="text-sm text-neutral-500 dark:text-neutral-400 font-mono">
                 Problem #{activeProblemId}
               </p>
             </div>
             {isPrefetchingThis && problemPrefetchState && problemPrefetchState.totalCount > 0 && (
-              <div className="w-full max-w-xs h-2 rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden">
+              <div className="w-full max-w-xs h-2 rounded-full bg-neutral-200 dark:bg-neutral-800 overflow-hidden">
                 <div
-                  className="h-full bg-indigo-500 transition-all duration-300 rounded-full"
+                  className="h-full bg-neutral-500 transition-all duration-300 rounded-full"
                   style={{
                     width: `${Math.min(
                       100,
@@ -526,7 +578,7 @@ export function PackagesVcsView() {
           <div className="overflow-x-auto">
             <table className="w-full text-left text-sm">
               <thead>
-                <tr className="border-b border-slate-200 dark:border-slate-700/80 bg-slate-50 dark:bg-slate-800/70 text-xs font-semibold uppercase tracking-wider text-slate-600 dark:text-slate-300">
+                <tr className="border-b border-neutral-200 dark:border-neutral-700/80 bg-neutral-50 dark:bg-neutral-800/70 text-xs font-semibold uppercase tracking-wider text-neutral-600 dark:text-neutral-300">
                   <th className="py-3.5 px-4">{t('packages.packageId')}</th>
                   <th className="py-3.5 px-4">{t('packages.type')}</th>
                   <th className="py-3.5 px-4">{t('packages.revision')}</th>
@@ -536,12 +588,12 @@ export function PackagesVcsView() {
                   <th className="py-3.5 px-4 text-right">{t('common.actions')}</th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
+              <tbody className="divide-y divide-neutral-200 dark:divide-neutral-800">
                 {packages.length === 0 ? (
                   <tr>
                     <td
                       colSpan={7}
-                      className="py-14 text-center text-sm text-slate-500 dark:text-slate-400"
+                      className="py-14 text-center text-sm text-neutral-500 dark:text-neutral-400"
                     >
                       {t('packages.noPackages')}
                     </td>
@@ -550,24 +602,24 @@ export function PackagesVcsView() {
                   packages.map((pkg) => (
                     <tr
                       key={pkg.id}
-                      className="hover:bg-indigo-50/50 dark:hover:bg-slate-800/60 transition-colors"
+                      className="hover:bg-neutral-50/50 dark:hover:bg-neutral-800/60 transition-colors"
                     >
-                      <td className="py-3.5 px-4 font-mono font-bold text-indigo-600 dark:text-indigo-400">
+                      <td className="py-3.5 px-4 font-mono font-semibold text-neutral-600 dark:text-neutral-400">
                         #{pkg.id}
                       </td>
                       <td className="py-3.5 px-4">
-                        <Badge tone="indigo">{pkg.type}</Badge>
+                        <Badge tone="neutral">{pkg.type}</Badge>
                       </td>
-                      <td className="py-3.5 px-4 font-mono font-medium text-slate-800 dark:text-slate-200">
+                      <td className="py-3.5 px-4 font-mono font-medium text-neutral-800 dark:text-neutral-200">
                         r{pkg.revision}
                       </td>
                       <td className="py-3.5 px-4">
                         <PackageStateBadge state={pkg.state} />
                       </td>
-                      <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300">
+                      <td className="py-3.5 px-4 text-neutral-600 dark:text-neutral-300">
                         {formatTimestamp(pkg.creationTimeSeconds)}
                       </td>
-                      <td className="py-3.5 px-4 text-slate-600 dark:text-slate-300 max-w-xs truncate">
+                      <td className="py-3.5 px-4 text-neutral-600 dark:text-neutral-300 max-w-xs truncate">
                         {pkg.comment || '—'}
                       </td>
                       <td className="py-3.5 px-4 text-right">
@@ -575,7 +627,7 @@ export function PackagesVcsView() {
                           type="button"
                           disabled={pkg.state !== 'READY' || downloadingId === pkg.id}
                           onClick={() => void handleDownloadPackage(pkg)}
-                          className="inline-flex items-center gap-2 h-9 px-4 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white shadow-sm disabled:opacity-40 transition-colors"
+                          className="inline-flex items-center gap-2 h-9 px-4 text-sm font-semibold rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 transition-colors"
                         >
                           {downloadingId === pkg.id ? (
                             <Loader2 className="w-4 h-4 animate-spin" />
@@ -605,7 +657,7 @@ export function PackagesVcsView() {
             <button
               type="button"
               onClick={() => setDiscardModalOpen(false)}
-              className="h-10 px-4 text-sm font-medium rounded-xl border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+              className="h-10 px-4 text-sm font-medium rounded-md border border-neutral-300 dark:border-neutral-700 text-neutral-700 dark:text-neutral-200 hover:bg-neutral-100 dark:hover:bg-neutral-800 transition-colors"
             >
               {t('common.cancel')}
             </button>
@@ -613,7 +665,7 @@ export function PackagesVcsView() {
               type="button"
               disabled={vcsBusy === 'discard'}
               onClick={() => void handleDiscardWorkingCopy()}
-              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-xl bg-rose-600 hover:bg-rose-500 text-white shadow-sm disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-2 h-10 px-5 text-sm font-semibold rounded-md bg-rose-600 hover:bg-rose-500 text-white disabled:opacity-50 transition-colors"
             >
               {vcsBusy === 'discard' && <Loader2 className="w-4 h-4 animate-spin" />}
               <span>{t('vcs.discardWorkingCopy')}</span>
@@ -622,10 +674,10 @@ export function PackagesVcsView() {
         }
       >
         <div className="flex items-start gap-3.5">
-          <div className="p-2 rounded-xl bg-rose-500/15 text-rose-600 dark:text-rose-400 shrink-0">
+          <div className="p-2 rounded-md bg-rose-500/15 text-rose-600 dark:text-rose-400 shrink-0">
             <AlertTriangle className="w-5 h-5" />
           </div>
-          <p className="text-sm leading-relaxed text-slate-700 dark:text-slate-200">
+          <p className="text-sm leading-relaxed text-neutral-700 dark:text-neutral-200">
             {t('vcs.discardConfirm', { problemId: activeProblemId })}
           </p>
         </div>

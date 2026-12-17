@@ -6,8 +6,9 @@ import { registerProblemsAndInfoCommands } from './commands/problems-info.js';
 import { registerStatementsAndJudgeCommands } from './commands/statements-judge.js';
 import { registerFilesAndSolutionsCommands } from './commands/files-solutions.js';
 import { registerTestsPackagesAndApiCommands } from './commands/tests-packages.js';
+import { registerMcpCommands } from './mcp.js';
 
-export const CLI_VERSION = '1.1.0';
+export const CLI_VERSION = '1.2.0';
 
 export { CliContext, type CliRuntimeOptions, type GlobalCliOptions } from './context.js';
 export * from './utils.js';
@@ -48,12 +49,14 @@ export function createProgram(runtime: CliRuntimeOptions = {}): Command {
   registerStatementsAndJudgeCommands(program, ctx);
   registerFilesAndSolutionsCommands(program, ctx);
   registerTestsPackagesAndApiCommands(program, ctx);
+  registerMcpCommands(program);
 
   // Propagate positional parsing & global convenience options to all subcommands so
   // both `pyp --json problems list` and `pyp problems list --json` work cleanly
   // without colliding with `pyp statement save --lang <statementLang>`.
   const attachGlobalOptions = (cmd: Command): void => {
     for (const sub of cmd.commands) {
+      if (sub.name() === 'mcp') continue;
       sub.enablePositionalOptions();
       if (sub.commands.length > 0) {
         attachGlobalOptions(sub);
@@ -111,6 +114,13 @@ export async function runCli(
   argv: string[] = process.argv,
   runtime: CliRuntimeOptions = {}
 ): Promise<void> {
+  if (argv[2] === 'mcp') {
+    const program = new Command().name('pyp');
+    if (runtime.exitOverride) program.exitOverride();
+    registerMcpCommands(program);
+    await program.parseAsync(argv);
+    return;
+  }
   const initialLang = runtime.initialLang ?? peekLeadingLang(argv);
   const program = createProgram(initialLang ? { ...runtime, initialLang } : runtime);
   await program.parseAsync(argv);

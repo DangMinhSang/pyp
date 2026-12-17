@@ -15,6 +15,7 @@ export interface ProfilesResponse {
 export interface HealthResponse {
   ok: boolean;
   version: string;
+  authRequired?: boolean;
   activeProfile: string | null;
   workspaceDir: string;
 }
@@ -70,7 +71,19 @@ export interface PolygonFilesResponse {
   auxFiles: PolygonFile[];
 }
 
-export type SolutionTag = 'MA' | 'OK' | 'RJ' | 'TL' | 'TO' | 'WA' | 'PE' | 'ML' | 'RE' | string;
+export type SolutionTag =
+  | 'MA'
+  | 'OK'
+  | 'RJ'
+  | 'TL'
+  | 'TO'
+  | 'TM'
+  | 'WA'
+  | 'PE'
+  | 'ML'
+  | 'RE'
+  | 'NR'
+  | string;
 
 export interface PolygonSolution {
   name: string;
@@ -132,7 +145,17 @@ export interface PolygonPackage {
 
 export interface PolygonApiParameterSpec {
   name: string;
-  type: 'string' | 'number' | 'integer' | 'boolean' | 'file' | 'enum' | 'text' | 'json' | 'string[]' | string;
+  type:
+    | 'string'
+    | 'number'
+    | 'integer'
+    | 'boolean'
+    | 'file'
+    | 'enum'
+    | 'text'
+    | 'json'
+    | 'string[]'
+    | string;
   required?: boolean;
   enumValues?: readonly string[];
   enum?: readonly string[];
@@ -243,7 +266,40 @@ export interface WorkspaceResponse {
   exists: boolean;
   dir: string;
   project?: ProblemWorkspace;
+  mcpHistory?: import('../lib/mcpHistory').McpAuditHistory;
 }
+
+export interface WorkspaceInitOptions {
+  dir?: string;
+  name?: string;
+  languages?: string[];
+  timeLimit?: number;
+  memoryLimit?: number;
+  interactive?: boolean;
+  checker?: string;
+  includeLibraries?: boolean;
+}
+
+export interface WorkspacePushPayload {
+  problemId: number;
+  dir?: string;
+  profile?: string;
+  sections?: string[];
+  languages?: string[];
+  commit?: boolean;
+  commitMessage?: string;
+  minorChanges?: boolean;
+}
+
+export interface WorkspacePublishPayload extends Omit<WorkspacePushPayload, 'problemId'> {
+  problemId?: number;
+  create: boolean;
+  profile: string;
+}
+
+export type WorkspacePublishResult =
+  | { ok: boolean; steps: PushStepResult[]; problemId: number; created: boolean; canceled?: false }
+  | { ok: false; steps: PushStepResult[]; problemId?: number; created?: boolean; canceled: true };
 
 export interface PushStepResult {
   section?: string;
@@ -301,7 +357,7 @@ export interface AppUpdateState {
   downloadedPath?: string;
   progress?: AppUpdateProgress;
   error?: string;
-  checkedAt?: number;
+  checkedAt?: string | number;
 }
 
 export type ActiveTab =

@@ -1,63 +1,31 @@
 import React from 'react';
 import { AlertTriangle, CheckCircle2, Info, X, XCircle } from 'lucide-react';
 import { useApp, type ToastVariant } from '../context/AppContext';
-import { cn } from '../lib/utils';
+import { useI18n } from '../lib/i18n';
 
-const VARIANT_STYLES: Record<ToastVariant, { icon: React.ReactNode; classes: string }> = {
-  success: {
-    icon: <CheckCircle2 className="w-5 h-5 text-emerald-500 shrink-0" />,
-    classes: 'border-emerald-500/40 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100',
-  },
-  error: {
-    icon: <XCircle className="w-5 h-5 text-rose-500 shrink-0" />,
-    classes: 'border-rose-500/50 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100',
-  },
-  warning: {
-    icon: <AlertTriangle className="w-5 h-5 text-amber-500 shrink-0" />,
-    classes: 'border-amber-500/45 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100',
-  },
-  info: {
-    icon: <Info className="w-5 h-5 text-indigo-500 shrink-0" />,
-    classes: 'border-indigo-500/40 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100',
-  },
+const ICONS: Record<ToastVariant, React.ReactNode> = {
+  success: <CheckCircle2 className="h-4 w-4 text-emerald-600 dark:text-emerald-400" />,
+  error: <XCircle className="h-4 w-4 text-rose-600 dark:text-rose-400" />,
+  warning: <AlertTriangle className="h-4 w-4 text-amber-600 dark:text-amber-400" />,
+  info: <Info className="h-4 w-4 text-blue-600 dark:text-blue-400" />,
 };
 
 export function ToastContainer() {
   const { toasts, dismissToast } = useApp();
-
+  const { t } = useI18n();
   if (toasts.length === 0) return null;
-
   return (
-    <div className="fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-md w-full pointer-events-none">
-      {toasts.map((item) => {
-        const style = VARIANT_STYLES[item.variant];
-        return (
-          <div
-            key={item.id}
-            role="status"
-            className={cn(
-              'pointer-events-auto flex items-start gap-3 px-4 py-3.5 rounded-xl border shadow-xl text-sm transition-all',
-              style.classes
-            )}
-          >
-            <div className="mt-0.5">{style.icon}</div>
-            <div className="flex-1 min-w-0">
-              {item.title && <div className="font-semibold text-sm mb-0.5">{item.title}</div>}
-              <div className="text-sm leading-relaxed break-words text-slate-700 dark:text-slate-200">
-                {item.message}
-              </div>
-            </div>
-            <button
-              type="button"
-              onClick={() => dismissToast(item.id)}
-              className="p-1 rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-400 hover:text-slate-700 dark:hover:text-slate-100"
-              aria-label="Dismiss"
-            >
-              <X className="w-4 h-4" />
-            </button>
-          </div>
-        );
-      })}
+    <div className="pointer-events-none fixed bottom-10 right-4 z-[60] flex max-h-[calc(100dvh-5rem)] w-[min(400px,calc(100vw-2rem))] flex-col gap-2 overflow-y-auto">
+      {toasts.map((item) => <div key={item.id} role={item.variant === 'error' ? 'alert' : 'status'} className="toast">
+        <span className="mt-0.5 shrink-0">{ICONS[item.variant]}</span>
+        <div className="min-w-0 flex-1">
+          {item.title && <div className="mb-0.5 font-semibold">{item.title}</div>}
+          <div className="text-muted break-words leading-5">{item.message}</div>
+        </div>
+        <button type="button" onClick={() => dismissToast(item.id)} className="btn btn-ghost btn-icon btn-sm -my-1 -mr-1" aria-label={t('common.close')}>
+          <X className="h-4 w-4" />
+        </button>
+      </div>)}
     </div>
   );
 }

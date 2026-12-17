@@ -21,6 +21,8 @@
 
 ---
 
+**新しい作問手順は現在のソース版で利用できます。** リリース済みの npm パッケージや `.exe` にはまだ含まれていません。[作問ガイド（英語）](AUTHORING.md)を参照してください。
+
 **PYP (Push Your Problem)** は、**Codeforces Polygon API** のための **ネイティブデスクトップ IDE（`.exe`）**・**多言語 CLI（`pyp`）**・**TypeScript SDK** を一体化した作問ツールキットです。競技プログラミングの作問者がローカル環境で多言語問題文（日本語・英語・ベトナム語・中国語・ロシア語ほか 24 以上の Polygon 言語）を執筆し、Polygon とシームレスに同期できるよう設計されています。
 
 <a id="features"></a>
@@ -33,7 +35,7 @@
 | **厳密な SHA-512 署名（`apiSig`）** | Polygon 公式の `<6文字ランダム><sha512(rand/method?sorted_params#secret)>` 署名を完全実装。日本語・ベトナム語・中国語・ロシア語などの UTF-8 整合性、重複パラメータ（`testIndex`）、空文字列保持、バイナリ `multipart/form-data` アップロードに完全対応。 |
 | **ネイティブ多言語対応** | UI と CLI を **5 言語**（`vi`, `en`, `zh`, `ja`, `ru`・**451 翻訳キー**で 100% パリティ保証）に完全ローカライズ。さらに **24 以上の Polygon 問題文言語**のスターターテンプレートとリアルタイム KaTeX/Polygon-TeX プレビュー（アラビア語・ペルシャ語・ヘブライ語の RTL 対応）を内蔵。 |
 | **Electron ネイティブデスクトップ IDE（`.exe`）** | ブラウザ不要の独立型 Windows アプリ：OS タイトルバー同期対応の **Midnight Slate ダーク／ライトテーマ**、ネイティブメニュー、フォルダ／ファイル／名前を付けて保存ダイアログ、`@pyp/core` への直接 IPC 通信を搭載。 |
-| **高速プリフェッチキャッシュ & 最適化** | **単一 IPC スライディングウィンドウ並列処理（`concurrency = 8`）** による一括プリフェッチキャッシュ（`すべて事前取得`・問題別プリフェッチ）と視認性の高いデュアルリングスピナー、`useDeferredValue` による遅延 KaTeX 描画と **LRU 言語キャッシュ** で、快適な入力と `0ms` のタブ切り替えを実現。 |
+| **事前取得とキャッシュ** | 問題ごと、または一括でデータを事前取得。KaTeX の遅延描画と言語別キャッシュで入力時やタブ切り替え時の処理負荷を抑えます。 |
 | **サンプル入出力の完全プレビュー** | Codeforces 形式のライブ問題文プレビューでサンプル入力・想定出力（`problem.testInput` / `problem.testAnswer`）を自動取得・キャッシュし、ローカルワークスペースでも `tests/01.ans` に解答を保存。 |
 | **アプリ内自動アップデーター** | デスクトップアプリ内から直接 **GitHub Releases** を確認し、進捗表示付きストリーミングダウンロードを実行。**NSIS インストーラー版**と **Portable `.exe` 版**の両方で自動アップデート可能。 |
 | **使いやすい CLI（`pyp`）** | ローカル作問・プル／プッシュ同期・`--json` による CI スクリプト連携・全 Polygon API の直接呼び出しに対応。 |
@@ -81,14 +83,15 @@ pyp api methods
 1. **PYP — Push Your Problem** を起動（またはターミナルから `pyp ui` / `pyp app` を実行）。
 2. **設定 (Settings)** -> **プロファイルを追加** を開き、[Polygon Settings -> API Keys](https://polygon.codeforces.com/settings) で発行した **API Key** と **API Secret** を入力して **接続テスト** を実行します。
 3. 表示言語（**日本語**、English、Tiếng Việt、简体中文、Русский）とダーク／ライトテーマを切り替えます。
-4. 問題一覧で **すべて事前取得 (Prefetch All)** を押すと全タブを即座に切り替えられます。**ローカル作業フォルダ** から多言語問題文をライブ KaTeX プレビュー付きで執筆し、ワンクリックで Polygon へプッシュできます。
+4. **ローカル問題ワークスペース** を開き、空のフォルダとチェッカーを選びます。同梱ライブラリを有効にしておくと、`testlib.h` と標準チェッカーをオフラインで使えます。A+B のサンプルを編集・テストし、Polygon に実際に問題を新規作成するときだけ作成を確定してください。
+5. Polygon 上の問題の **基本情報** にある共有パネルで、ユーザー名を入力し、**READ** または **READ / WRITE** を選びます。権限変更はコミット不要で即時に反映されます。`OWNER` や `@group` の項目は変更できません。
 
 ### コマンドライン（CLI）
 
 #### 1. Polygon API 認証情報の設定
 
 ```bash
-pyp auth add default --key <API_KEY> --secret <API_SECRET>
+pyp auth add default --key YOUR_API_KEY
 pyp auth test
 ```
 
@@ -101,18 +104,21 @@ export POLYGON_API_URL="https://polygon.codeforces.com/api"  # 任意
 export POLYGON_PIN="1234"                                     # 任意
 ```
 
-#### 2. 多言語問題の初期化・プル・プッシュ
+#### 2. 多言語問題の初期化と公開
 
 ```bash
-# 日本語・英語・ベトナム語の問題文テンプレートでローカルプロジェクトを作成
-pyp init ./my-problem --name "A + B 問題" --langs ja,en,vi
+# チェッカーの一覧を確認し、ローカルワークスペースを初期化
+pyp init --list-checkers
+pyp init ./my-problem --name my-problem --langs ja,en,vi --checker tokens
 
-# Polygon の既存問題をローカルへプル（サンプル入出力も自動取得）
-pyp pull 123456 ./my-problem
+# 編集とテストの後、Polygon に問題を新規作成してアップロード
+pyp publish ./my-problem --create
 
-# ローカルの変更を Polygon へプッシュしてコミット
-pyp push 123456 ./my-problem --langs ja,en,vi --commit --message "問題文とテストケースを更新"
+# 保存済みの問題 ID で再試行または更新
+pyp publish ./my-problem
 ```
+
+新しい問題 ID はアップロード前に保存されます。一部のアップロードに失敗した場合は ID を残し、`--create` を付けずに再試行してください。既存の問題には `pyp pull <id> [dir]` と `pyp push <id> [dir]` も引き続き使えます。
 
 #### 3. CLI 表示言語の切り替え
 
@@ -134,6 +140,7 @@ pyp config lang ja   # vi | en | zh | ja | ru
 | `pyp config` | CLI・UI のデフォルト言語設定と確認（`lang`, `show`） | `pyp config lang ja` |
 | `pyp init [dir]` | ローカル多言語 Polygon 問題ワークスペースを初期化 | `pyp init ./prob-a --langs ja,en` |
 | `pyp pull <id> [dir]` | Polygon からローカルワークスペースへ問題をプル | `pyp pull 123456 ./prob-a` |
+| `pyp publish [dir]` | 保存済みの ID に公開。ID がない場合のみ `--create` で新規作成を指定 | `pyp publish ./prob-a --create` |
 | `pyp push <id> [dir]` | ローカルワークスペースを Polygon へプッシュ（`--sections`, `--langs`, `--commit`） | `pyp push 123456 ./prob-a --commit` |
 | `pyp ui` / `pyp app` | PYP デスクトップアプリを起動（`--web` でローカル Web サーバー起動） | `pyp ui --dir ./prob-a` |
 | `pyp problems` / `pyp contest` | 問題一覧の表示・コンテストに含まれる問題の取得 | `pyp problems list` / `pyp contest problems 54321` |
@@ -231,8 +238,6 @@ flowchart TB
 | [`@pyp/web`](../packages/web) | React + Vite + TypeScript + Tailwind CSS + KaTeX によるスタジオ UI（Electron IPC / HTTP 両対応） |
 | [`@pyp/desktop`](../packages/desktop) | OS ネイティブメニュー・ファイルダイアログ・アプリ内自動更新・Windows `.exe` パッケージングを備えた Electron デスクトップアプリ |
 
-> 全パッケージ合わせて **86/86 件の自動テスト**（`vitest`）がすべてグリーンで通過しています。
-
 ---
 
 <a id="development"></a>
@@ -248,7 +253,7 @@ npm install
 # 依存順に全 6 パッケージをビルド
 npm run build
 
-# 全ワークスペースのユニットテスト（86 件）を実行
+# 全ワークスペースのテストを実行
 npm test
 
 # Electron デスクトップアプリをローカル起動
